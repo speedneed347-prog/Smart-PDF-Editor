@@ -93,7 +93,8 @@ data class TextElement(
     val isBold: Boolean = false,
     val isItalic: Boolean = false,
     val isUnderline: Boolean = false,
-    val textColorArgb: Int = 0xFF111827.toInt(),
+    val fontWeightValue: Int = if (isBold) 700 else 400,
+    val textColorArgb: Int = 0xFF0F172A.toInt(),
     val backgroundColorArgb: Int = 0xFFFFFFFF.toInt(),
     val alignment: TextAlignment = TextAlignment.LEFT,
     val rotationDeg: Float = 0f,
@@ -102,6 +103,7 @@ data class TextElement(
     val isDeleted: Boolean = false,
     val lineGroupId: String = id,
     val ocrConfidence: Float? = null,
+    val styleAutoMatched: Boolean = false,
 ) {
     val requiresPatchLayer: Boolean get() = source == ElementSource.OCR_DETECTED
     val engineSubtitle: String

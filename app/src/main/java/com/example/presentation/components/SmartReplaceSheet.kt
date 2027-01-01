@@ -57,6 +57,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -98,7 +99,8 @@ fun SmartReplaceSheet(
     var draftText by remember(element.id) { mutableStateOf(element.text) }
     var fontId by remember(element.id) { mutableStateOf(element.fontFamilyId) }
     var fontSizePt by remember(element.id) { mutableFloatStateOf(element.fontSizePt.coerceIn(7f, 48f)) }
-    var isBold by remember(element.id) { mutableStateOf(element.isBold) }
+    var fontWeightValue by remember(element.id) { mutableIntStateOf(element.fontWeightValue.coerceIn(300, 900)) }
+    var isBold by remember(element.id) { mutableStateOf(element.isBold || element.fontWeightValue >= 600) }
     var isItalic by remember(element.id) { mutableStateOf(element.isItalic) }
     var isUnderline by remember(element.id) { mutableStateOf(element.isUnderline) }
     var alignment by remember(element.id) { mutableStateOf(element.alignment) }
@@ -107,6 +109,7 @@ fun SmartReplaceSheet(
     var rotationDeg by remember(element.id) { mutableFloatStateOf(element.rotationDeg) }
     var showEmptyError by remember { mutableStateOf(false) }
 
+    val context = androidx.compose.ui.platform.LocalContext.current
     val previewFontFamily = fontFamilyForText(draftText, fontId)
 
     ModalBottomSheet(
@@ -226,9 +229,47 @@ fun SmartReplaceSheet(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Live document-style preview strip
+            // Auto-matched optical style summary pill
+            if (element.styleAutoMatched) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(12.dp)
+                                .clip(CircleShape)
+                                .background(Color(element.textColorArgb))
+                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),
+                        )
+                        Text(
+                            text = String.format(
+                                "Auto-matched: %.1f pt · %s · %s %d",
+                                element.fontSizePt,
+                                com.example.core.util.ColorSampler.argbToHex(element.textColorArgb),
+                                com.example.core.util.ColorSampler.weightGradeLabel(element.fontWeightValue),
+                                element.fontWeightValue,
+                            ),
+                            style = MaterialTheme.typography.labelSmall.tabular(),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+
+            // Live document-style preview strip rendered with exact same TextPaint stroke-depth engine
             Text(
-                text = "Live Preview",
+                text = "Live Preview (exact ink & stroke depth)",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -241,30 +282,73 @@ fun SmartReplaceSheet(
                     .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
                     .padding(horizontal = 14.dp, vertical = 12.dp),
             ) {
-                Text(
-                    text = draftText.ifBlank { " " },
-                    style = TextStyle(
-                        fontFamily = previewFontFamily,
-                        fontSize = fontSizePt.coerceIn(9f, 28f).sp,
-                        fontWeight = if (isBold) FontWeight.Bold else FontWeight.Normal,
-                        fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
-                        textDecoration = if (isUnderline) TextDecoration.Underline else TextDecoration.None,
-                        color = Color(textColorArgb),
-                        textAlign = when (alignment) {
-                            TextAlignment.LEFT -> TextAlign.Start
-                            TextAlignment.CENTER -> TextAlign.Center
-                            TextAlignment.RIGHT -> TextAlign.End
-                        },
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                val displayText = draftText.ifBlank { " " }
+                val previewDensity = androidx.compose.ui.platform.LocalDensity.current
+                val previewHeightDp = remember(displayText, fontSizePt, fontWeightValue) {
+                    val lines = displayText.count { it == '\n' } + 1
+                    (fontSizePt.coerceIn(10f, 30f) * 1.45f * lines + 8f).dp
+                }
+                androidx.compose.foundation.Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(previewHeightDp),
+                ) {
+                    val textSizePx = with(previewDensity) { fontSizePt.coerceIn(9f, 30f).sp.toPx() }
+                    val strokeBoost = com.example.core.util.ColorSampler.strokeWidthForWeight(
+                        fontWeight = fontWeightValue,
+                        textSizePx = textSizePx,
+                    )
+                    val paint = android.text.TextPaint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                        color = android.graphics.Color.rgb(
+                            android.graphics.Color.red(textColorArgb),
+                            android.graphics.Color.green(textColorArgb),
+                            android.graphics.Color.blue(textColorArgb),
+                        )
+                        textSize = textSizePx
+                        typeface = FontRegistry.getAndroidTypeface(
+                            context = context,
+                            fontId = fontId,
+                            text = displayText,
+                            bold = isBold || fontWeightValue >= 600,
+                            italic = isItalic,
+                        )
+                        isFakeBoldText = fontWeightValue >= 600
+                        if (strokeBoost > 0f) {
+                            style = android.graphics.Paint.Style.FILL_AND_STROKE
+                            strokeWidth = strokeBoost
+                            strokeJoin = android.graphics.Paint.Join.ROUND
+                            strokeCap = android.graphics.Paint.Cap.ROUND
+                        } else {
+                            style = android.graphics.Paint.Style.FILL
+                        }
+                        isUnderlineText = isUnderline
+                    }
+                    val align = when (alignment) {
+                        TextAlignment.LEFT -> android.text.Layout.Alignment.ALIGN_NORMAL
+                        TextAlignment.CENTER -> android.text.Layout.Alignment.ALIGN_CENTER
+                        TextAlignment.RIGHT -> android.text.Layout.Alignment.ALIGN_OPPOSITE
+                    }
+                    val widthPx = size.width.toInt().coerceAtLeast(32)
+                    val layout = android.text.StaticLayout.Builder.obtain(
+                        displayText,
+                        0,
+                        displayText.length,
+                        paint,
+                        widthPx,
+                    ).setAlignment(align).setIncludePad(true).build()
+                    val offsetY = ((size.height - layout.height) / 2f).coerceAtLeast(0f)
+                    drawContext.canvas.nativeCanvas.save()
+                    drawContext.canvas.nativeCanvas.translate(0f, offsetY)
+                    layout.draw(drawContext.canvas.nativeCanvas)
+                    drawContext.canvas.nativeCanvas.restore()
+                }
             }
 
             Spacer(modifier = Modifier.height(14.dp))
             HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Font size slider with tabular numeral readout
+            // Font size slider with fine 0.5 pt steppers and tabular numeral readout
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -275,11 +359,25 @@ fun SmartReplaceSheet(
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
-                Text(
-                    text = String.format("%.1f pt", fontSizePt),
-                    style = MaterialTheme.typography.labelLarge.tabular(),
-                    color = MaterialTheme.colorScheme.primary,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = { fontSizePt = (fontSizePt - 0.5f).coerceAtLeast(7f) },
+                        modifier = Modifier.testTag("font_size_minus_button"),
+                    ) {
+                        Text("−0.5", style = MaterialTheme.typography.labelMedium.tabular())
+                    }
+                    Text(
+                        text = String.format("%.1f pt", fontSizePt),
+                        style = MaterialTheme.typography.labelLarge.tabular(),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    TextButton(
+                        onClick = { fontSizePt = (fontSizePt + 0.5f).coerceAtMost(48f) },
+                        modifier = Modifier.testTag("font_size_plus_button"),
+                    ) {
+                        Text("+0.5", style = MaterialTheme.typography.labelMedium.tabular())
+                    }
+                }
             }
             Slider(
                 value = fontSizePt,
@@ -288,6 +386,36 @@ fun SmartReplaceSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("font_size_slider"),
+            )
+
+            // Stroke Weight / Ink Depth slider (fixes thin/light rendering on static TTF fonts)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Stroke Weight / Depth",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "${com.example.core.util.ColorSampler.weightGradeLabel(fontWeightValue)} · $fontWeightValue",
+                    style = MaterialTheme.typography.labelLarge.tabular(),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Slider(
+                value = fontWeightValue.toFloat(),
+                onValueChange = {
+                    val snapped = ((it / 50f).toInt() * 50).coerceIn(300, 900)
+                    fontWeightValue = snapped
+                    isBold = snapped >= 600
+                },
+                valueRange = 300f..900f,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("font_weight_slider"),
             )
 
             // Font family selector strip
@@ -328,7 +456,10 @@ fun SmartReplaceSheet(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(
                         selected = isBold,
-                        onClick = { isBold = !isBold },
+                        onClick = {
+                            isBold = !isBold
+                            fontWeightValue = if (isBold) 700 else 400
+                        },
                         label = {
                             Icon(
                                 imageVector = Icons.Outlined.FormatBold,
@@ -428,24 +559,26 @@ fun SmartReplaceSheet(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Text ink color palette
+            // Text ink color palette (with auto-sampled core ink color first)
             Text(
-                text = "Text Color",
-                style = MaterialTheme.typography.labelMedium,
+                text = "Text Color (${com.example.core.util.ColorSampler.argbToHex(textColorArgb)})",
+                style = MaterialTheme.typography.labelMedium.tabular(),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(modifier = Modifier.height(6.dp))
+            val inkPalette = remember(element.textColorArgb) {
+                (listOf(element.textColorArgb) + DocumentColorSwatches.map { it.toArgb() }).distinctBy { it and 0xFFFFFF }
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                DocumentColorSwatches.forEach { swatch ->
-                    val argb = swatch.toArgb()
+                inkPalette.forEach { argb ->
                     val selected = (textColorArgb and 0xFFFFFF) == (argb and 0xFFFFFF)
                     ColorSwatchCircle(
-                        color = swatch,
+                        color = Color(argb),
                         selected = selected,
                         onClick = { textColorArgb = argb },
                     )
@@ -509,7 +642,8 @@ fun SmartReplaceSheet(
                             text = draftText,
                             fontFamilyId = FontRegistry.detectScriptFontId(draftText, fontId),
                             fontSizePt = fontSizePt,
-                            isBold = isBold,
+                            fontWeightValue = fontWeightValue,
+                            isBold = isBold || fontWeightValue >= 600,
                             isItalic = isItalic,
                             isUnderline = isUnderline,
                             alignment = alignment,
@@ -538,6 +672,7 @@ fun SmartReplaceSheet(
                         draftText = element.originalText
                         fontId = element.fontFamilyId
                         fontSizePt = element.fontSizePt
+                        fontWeightValue = element.fontWeightValue
                         isBold = element.isBold
                         isItalic = element.isItalic
                         isUnderline = element.isUnderline
@@ -546,7 +681,7 @@ fun SmartReplaceSheet(
                     },
                     modifier = Modifier.align(Alignment.CenterHorizontally),
                 ) {
-                    Text("Reset to original text")
+                    Text("Reset to detected original style")
                 }
             }
         }

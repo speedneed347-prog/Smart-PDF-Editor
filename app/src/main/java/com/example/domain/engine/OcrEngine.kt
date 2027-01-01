@@ -106,16 +106,21 @@ class OcrEngine(private val context: Context) {
                 for (line in block.lines) {
                     val lineBox = line.boundingBox ?: continue
                     val lineRectPx = RectF(lineBox)
-                    val lineBg = ColorSampler.sampleBackgroundColor(bitmap, lineRectPx)
-                    val lineInk = ColorSampler.sampleInkColor(bitmap, lineRectPx, lineBg)
                     val linePdfRect = PdfRect(
                         left = lineBox.left * scaleX,
                         top = lineBox.top * scaleY,
                         right = lineBox.right * scaleX,
                         bottom = lineBox.bottom * scaleY,
                     )
+                    val pxPerPtY = if (scaleY > 0f) 1f / scaleY else 1f
+                    val lineStyle = ColorSampler.analyzeTextStyle(
+                        bitmap = bitmap,
+                        boxInBitmapPx = lineRectPx,
+                        pxPerPtY = pxPerPtY,
+                        hintFontSizePt = (linePdfRect.height * 0.80f).coerceIn(6f, 64f),
+                    )
                     val lineId = UUID.randomUUID().toString()
-                    val fontSizePt = (linePdfRect.height * 0.78f).coerceIn(6f, 64f)
+                    val fontSizePt = (lineStyle.measuredFontSizePt ?: (linePdfRect.height * 0.80f)).coerceIn(6f, 64f)
                     val fontId = if (isDevanagari) "noto_sans_devanagari" else "noto_sans"
 
                     lines.add(
@@ -129,24 +134,31 @@ class OcrEngine(private val context: Context) {
                             fontFamilyId = FontRegistry.detectScriptFontId(line.text, fontId),
                             originalFontName = if (isDevanagari) "OCR Devanagari" else "OCR Latin",
                             fontSizePt = fontSizePt,
-                            textColorArgb = lineInk,
-                            backgroundColorArgb = lineBg,
+                            isBold = lineStyle.isBold,
+                            fontWeightValue = lineStyle.estimatedFontWeight,
+                            textColorArgb = lineStyle.inkColorArgb,
+                            backgroundColorArgb = lineStyle.backgroundColorArgb,
                             source = ElementSource.OCR_DETECTED,
                             lineGroupId = lineId,
                             ocrConfidence = line.confidence,
+                            styleAutoMatched = true,
                         )
                     )
 
                     for (el in line.elements) {
                         val wBox = el.boundingBox ?: continue
                         val wRectPx = RectF(wBox)
-                        val wBg = ColorSampler.sampleBackgroundColor(bitmap, wRectPx)
-                        val wInk = ColorSampler.sampleInkColor(bitmap, wRectPx, wBg)
                         val wPdfRect = PdfRect(
                             left = wBox.left * scaleX,
                             top = wBox.top * scaleY,
                             right = wBox.right * scaleX,
                             bottom = wBox.bottom * scaleY,
+                        )
+                        val wStyle = ColorSampler.analyzeTextStyle(
+                            bitmap = bitmap,
+                            boxInBitmapPx = wRectPx,
+                            pxPerPtY = pxPerPtY,
+                            hintFontSizePt = (wPdfRect.height * 0.80f).coerceIn(6f, 64f),
                         )
                         words.add(
                             TextElement(
@@ -157,12 +169,15 @@ class OcrEngine(private val context: Context) {
                                 bounds = wPdfRect,
                                 fontFamilyId = FontRegistry.detectScriptFontId(el.text, fontId),
                                 originalFontName = if (isDevanagari) "OCR Devanagari" else "OCR Latin",
-                                fontSizePt = (wPdfRect.height * 0.78f).coerceIn(6f, 64f),
-                                textColorArgb = wInk,
-                                backgroundColorArgb = wBg,
+                                fontSizePt = (wStyle.measuredFontSizePt ?: (wPdfRect.height * 0.80f)).coerceIn(6f, 64f),
+                                isBold = wStyle.isBold,
+                                fontWeightValue = wStyle.estimatedFontWeight,
+                                textColorArgb = wStyle.inkColorArgb,
+                                backgroundColorArgb = wStyle.backgroundColorArgb,
                                 source = ElementSource.OCR_DETECTED,
                                 lineGroupId = lineId,
                                 ocrConfidence = el.confidence,
+                                styleAutoMatched = true,
                             )
                         )
                     }
@@ -218,13 +233,18 @@ class OcrEngine(private val context: Context) {
                     if (lineText.isNotEmpty() && lineRect != null && !lineRect.isEmpty) {
                         currentLineId = UUID.randomUUID().toString()
                         val pxRect = RectF(lineRect)
-                        val bg = ColorSampler.sampleBackgroundColor(bitmap, pxRect)
-                        val ink = ColorSampler.sampleInkColor(bitmap, pxRect, bg)
                         val pdfRect = PdfRect(
                             left = lineRect.left * scaleX,
                             top = lineRect.top * scaleY,
                             right = lineRect.right * scaleX,
                             bottom = lineRect.bottom * scaleY,
+                        )
+                        val pxPerPtY = if (scaleY > 0f) 1f / scaleY else 1f
+                        val style = ColorSampler.analyzeTextStyle(
+                            bitmap = bitmap,
+                            boxInBitmapPx = pxRect,
+                            pxPerPtY = pxPerPtY,
+                            hintFontSizePt = (pdfRect.height * 0.76f).coerceIn(7f, 60f),
                         )
                         lines.add(
                             TextElement(
@@ -236,12 +256,15 @@ class OcrEngine(private val context: Context) {
                                 bounds = pdfRect,
                                 fontFamilyId = "noto_sans_bengali",
                                 originalFontName = "Tesseract ben",
-                                fontSizePt = (pdfRect.height * 0.72f).coerceIn(7f, 60f),
-                                textColorArgb = ink,
-                                backgroundColorArgb = bg,
+                                fontSizePt = (style.measuredFontSizePt ?: (pdfRect.height * 0.76f)).coerceIn(7f, 60f),
+                                isBold = style.isBold,
+                                fontWeightValue = style.estimatedFontWeight,
+                                textColorArgb = style.inkColorArgb,
+                                backgroundColorArgb = style.backgroundColorArgb,
                                 source = ElementSource.OCR_DETECTED,
                                 lineGroupId = currentLineId,
                                 ocrConfidence = iterator.confidence(TessBaseAPI.PageIteratorLevel.RIL_TEXTLINE) / 100f,
+                                styleAutoMatched = true,
                             )
                         )
                     }
@@ -255,13 +278,18 @@ class OcrEngine(private val context: Context) {
                     val wordRect = iterator.getBoundingRect(TessBaseAPI.PageIteratorLevel.RIL_WORD)
                     if (wordText.isNotEmpty() && wordRect != null && !wordRect.isEmpty) {
                         val pxRect = RectF(wordRect)
-                        val bg = ColorSampler.sampleBackgroundColor(bitmap, pxRect)
-                        val ink = ColorSampler.sampleInkColor(bitmap, pxRect, bg)
                         val pdfRect = PdfRect(
                             left = wordRect.left * scaleX,
                             top = wordRect.top * scaleY,
                             right = wordRect.right * scaleX,
                             bottom = wordRect.bottom * scaleY,
+                        )
+                        val pxPerPtY = if (scaleY > 0f) 1f / scaleY else 1f
+                        val style = ColorSampler.analyzeTextStyle(
+                            bitmap = bitmap,
+                            boxInBitmapPx = pxRect,
+                            pxPerPtY = pxPerPtY,
+                            hintFontSizePt = (pdfRect.height * 0.76f).coerceIn(7f, 60f),
                         )
                         val parentLine = lines.firstOrNull { line ->
                             pdfRect.centerY in line.bounds.top..line.bounds.bottom
@@ -275,12 +303,15 @@ class OcrEngine(private val context: Context) {
                                 bounds = pdfRect,
                                 fontFamilyId = "noto_sans_bengali",
                                 originalFontName = "Tesseract ben",
-                                fontSizePt = (pdfRect.height * 0.72f).coerceIn(7f, 60f),
-                                textColorArgb = ink,
-                                backgroundColorArgb = bg,
+                                fontSizePt = (style.measuredFontSizePt ?: (pdfRect.height * 0.76f)).coerceIn(7f, 60f),
+                                isBold = style.isBold,
+                                fontWeightValue = style.estimatedFontWeight,
+                                textColorArgb = style.inkColorArgb,
+                                backgroundColorArgb = style.backgroundColorArgb,
                                 source = ElementSource.OCR_DETECTED,
                                 lineGroupId = parentLine,
                                 ocrConfidence = iterator.confidence(TessBaseAPI.PageIteratorLevel.RIL_WORD) / 100f,
+                                styleAutoMatched = true,
                             )
                         )
                     }

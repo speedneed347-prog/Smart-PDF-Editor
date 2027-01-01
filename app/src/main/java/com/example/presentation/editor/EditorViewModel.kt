@@ -676,7 +676,7 @@ class EditorViewModel(
         viewModelScope.launch {
             var enriched = element
             if (!element.isModified && element.source != ElementSource.USER_ADDED) {
-                val bmp = loadPageBitmap(element.pageIndex, widthPx = 1150)
+                val bmp = loadPageBitmap(element.pageIndex, widthPx = 1400)
                 val page = _uiState.value.pages.getOrNull(element.pageIndex)
                 if (bmp != null && page != null) {
                     val sx = bmp.width / page.widthPt.coerceAtLeast(1f)
@@ -687,15 +687,22 @@ class EditorViewModel(
                         element.originalBounds.right * sx,
                         element.originalBounds.bottom * sy,
                     )
-                    val sampledBg = withContext(Dispatchers.Default) {
-                        ColorSampler.sampleBackgroundColor(bmp, rectPx)
-                    }
-                    val sampledInk = withContext(Dispatchers.Default) {
-                        ColorSampler.sampleInkColor(bmp, rectPx, sampledBg)
+                    val style = withContext(Dispatchers.Default) {
+                        ColorSampler.analyzeTextStyle(
+                            bitmap = bmp,
+                            boxInBitmapPx = rectPx,
+                            pxPerPtY = sy,
+                            hintBoldFromPdfFont = element.isBold,
+                            hintFontSizePt = element.fontSizePt,
+                        )
                     }
                     enriched = element.copy(
-                        backgroundColorArgb = sampledBg,
-                        textColorArgb = sampledInk,
+                        backgroundColorArgb = style.backgroundColorArgb,
+                        textColorArgb = style.inkColorArgb,
+                        fontWeightValue = style.estimatedFontWeight,
+                        isBold = style.isBold,
+                        fontSizePt = style.measuredFontSizePt ?: element.fontSizePt,
+                        styleAutoMatched = true,
                     )
                 }
             }

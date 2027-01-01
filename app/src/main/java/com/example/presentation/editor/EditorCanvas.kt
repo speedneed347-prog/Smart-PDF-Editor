@@ -465,16 +465,35 @@ private fun DrawScope.drawShapedTextOverlay(
 ) {
     drawIntoCanvas { canvas ->
         val nativeCanvas = canvas.nativeCanvas
+        val textSizePx = (elem.fontSizePt * sy).coerceAtLeast(6f)
+        val strokeBoost = com.example.core.util.ColorSampler.strokeWidthForWeight(
+            fontWeight = elem.fontWeightValue,
+            textSizePx = textSizePx,
+        )
         val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = elem.textColorArgb
-            textSize = (elem.fontSizePt * sy).coerceAtLeast(6f)
+            // Always preserve full crisp alpha for ink color so text never looks faded
+            color = android.graphics.Color.rgb(
+                android.graphics.Color.red(elem.textColorArgb),
+                android.graphics.Color.green(elem.textColorArgb),
+                android.graphics.Color.blue(elem.textColorArgb),
+            )
+            textSize = textSizePx
             typeface = FontRegistry.getAndroidTypeface(
                 context,
                 elem.fontFamilyId,
                 elem.text,
-                elem.isBold,
+                elem.isBold || elem.fontWeightValue >= 600,
                 elem.isItalic,
             )
+            isFakeBoldText = elem.fontWeightValue >= 600
+            if (strokeBoost > 0f) {
+                style = Paint.Style.FILL_AND_STROKE
+                strokeWidth = strokeBoost
+                strokeJoin = Paint.Join.ROUND
+                strokeCap = Paint.Cap.ROUND
+            } else {
+                style = Paint.Style.FILL
+            }
             isUnderlineText = elem.isUnderline
         }
         val boxWidthPx = max(24, (elem.bounds.width * sx * 1.1f).toInt())

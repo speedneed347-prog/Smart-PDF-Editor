@@ -484,6 +484,21 @@ class PdfContentEngine(private val context: Context) {
         }
 
         setNonStrokingColor(cs, elem.textColorArgb)
+        val extraVectorStrokePt = if (!elem.isBold && elem.fontWeightValue >= 550) {
+            com.example.core.util.ColorSampler.strokeWidthForWeight(elem.fontWeightValue, fontSize)
+        } else if (elem.fontWeightValue >= 750) {
+            com.example.core.util.ColorSampler.strokeWidthForWeight(elem.fontWeightValue, fontSize) * 0.65f
+        } else {
+            0f
+        }
+        if (extraVectorStrokePt > 0f) {
+            setStrokingColor(cs, elem.textColorArgb)
+            cs.setLineWidth(extraVectorStrokePt)
+            cs.setRenderingMode(com.tom_roush.pdfbox.pdmodel.graphics.state.RenderingMode.FILL_STROKE)
+        } else {
+            cs.setRenderingMode(com.tom_roush.pdfbox.pdmodel.graphics.state.RenderingMode.FILL)
+        }
+
         safeTextLines.forEachIndexed { lineIdx, line ->
             val textWidth = runCatching {
                 pdfFont.getStringWidth(line) / 1000f * fontSize
@@ -502,6 +517,7 @@ class PdfContentEngine(private val context: Context) {
             cs.endText()
 
             if (elem.isUnderline && line.isNotBlank()) {
+                cs.setRenderingMode(com.tom_roush.pdfbox.pdmodel.graphics.state.RenderingMode.FILL)
                 setStrokingColor(cs, elem.textColorArgb)
                 cs.setLineWidth((fontSize * 0.06f).coerceAtLeast(0.5f))
                 val underlineY = baselineY - fontSize * 0.14f
@@ -520,16 +536,34 @@ class PdfContentEngine(private val context: Context) {
         pageHeight: Float,
     ) {
         val scale = 3f
+        val textSizePx = elem.fontSizePt * scale
+        val strokeBoost = com.example.core.util.ColorSampler.strokeWidthForWeight(
+            fontWeight = elem.fontWeightValue,
+            textSizePx = textSizePx,
+        )
         val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = elem.textColorArgb
-            textSize = elem.fontSizePt * scale
+            color = Color.rgb(
+                Color.red(elem.textColorArgb),
+                Color.green(elem.textColorArgb),
+                Color.blue(elem.textColorArgb),
+            )
+            textSize = textSizePx
             typeface = FontRegistry.getAndroidTypeface(
                 context,
                 elem.fontFamilyId,
                 elem.text,
-                elem.isBold,
+                elem.isBold || elem.fontWeightValue >= 600,
                 elem.isItalic,
             )
+            isFakeBoldText = elem.fontWeightValue >= 600
+            if (strokeBoost > 0f) {
+                style = Paint.Style.FILL_AND_STROKE
+                strokeWidth = strokeBoost
+                strokeJoin = Paint.Join.ROUND
+                strokeCap = Paint.Cap.ROUND
+            } else {
+                style = Paint.Style.FILL
+            }
             isUnderlineText = elem.isUnderline
         }
         val boxWidthPx = max(120, (elem.bounds.width * scale * 1.15f).toInt())
@@ -648,10 +682,23 @@ class PdfContentEngine(private val context: Context) {
             val lineBounds = buildBounds(validPositions)
             val firstPos = validPositions.first()
             val fontName = firstPos.font?.name ?: "Helvetica"
-            val fontSize = firstPos.fontSizeInPt.takeIf { it in 4f..144f }
-                ?: lineBounds.height.coerceIn(7f, 72f)
+            val fontSize = max(
+                firstPos.fontSizeInPt.takeIf { it in 4f..144f } ?: 0f,
+                firstPos.yScale.takeIf { it in 4f..144f } ?: 0f,
+            ).takeIf { it in 4f..144f } ?: lineBounds.height.coerceIn(7f, 72f)
             val isBold = fontName.contains("Bold", ignoreCase = true) ||
-                fontName.contains("Black", ignoreCase = true)
+                fontName.contains("Black", ignoreCase = true) ||
+                fontName.contains("Heavy", ignoreCase = true) ||
+                fontName.contains("SemiBold", ignoreCase = true) ||
+                fontName.contains("Demi", ignoreCase = true)
+            val baseWeight = when {
+                fontName.contains("Black", ignoreCase = true) -> 900
+                fontName.contains("ExtraBold", ignoreCase = true) || fontName.contains("Heavy", ignoreCase = true) -> 800
+                fontName.contains("Bold", ignoreCase = true) -> 700
+                fontName.contains("SemiBold", ignoreCase = true) || fontName.contains("Demi", ignoreCase = true) -> 600
+                fontName.contains("Medium", ignoreCase = true) -> 500
+                else -> 400
+            }
             val isItalic = fontName.contains("Italic", ignoreCase = true) ||
                 fontName.contains("Oblique", ignoreCase = true)
             val fontFamilyId = FontRegistry.detectScriptFontId(
@@ -676,6 +723,7 @@ class PdfContentEngine(private val context: Context) {
                     fontSizePt = fontSize,
                     isBold = isBold,
                     isItalic = isItalic,
+                    fontWeightValue = baseWeight,
                     source = ElementSource.PDF_NATIVE,
                     lineGroupId = lineId,
                 )
@@ -688,8 +736,12 @@ class PdfContentEngine(private val context: Context) {
                 val wText = wordBuffer.joinToString("") { it.unicode }.trim()
                 if (wText.isNotEmpty()) {
                     val wBounds = buildBounds(wordBuffer)
-                    val wFont = wordBuffer.first().font?.name ?: fontName
-                    val wSize = wordBuffer.first().fontSizeInPt.takeIf { it in 4f..144f } ?: fontSize
+                    val wFirst = wordBuffer.first()
+                    val wFont = wFirst.font?.name ?: fontName
+                    val wSize = max(
+                        wFirst.fontSizeInPt.takeIf { it in 4f..144f } ?: 0f,
+                        wFirst.yScale.takeIf { it in 4f..144f } ?: 0f,
+                    ).takeIf { it in 4f..144f } ?: fontSize
                     extractedWords.add(
                         TextElement(
                             pageIndex = pageIndex,
@@ -702,6 +754,7 @@ class PdfContentEngine(private val context: Context) {
                             fontSizePt = wSize,
                             isBold = isBold,
                             isItalic = isItalic,
+                            fontWeightValue = baseWeight,
                             source = ElementSource.PDF_NATIVE,
                             lineGroupId = lineId,
                         )
