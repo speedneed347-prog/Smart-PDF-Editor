@@ -155,7 +155,7 @@ fun EditingToolbar(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
                         onClick = onZoomOut,
-                        enabled = zoomScale > 0.6f,
+                        enabled = zoomScale > 0.51f,
                         modifier = Modifier.testTag("zoom_out_button"),
                     ) {
                         Icon(
@@ -179,7 +179,7 @@ fun EditingToolbar(
                     }
                     IconButton(
                         onClick = onZoomIn,
-                        enabled = zoomScale < 3.4f,
+                        enabled = zoomScale < 4.49f,
                         modifier = Modifier.testTag("zoom_in_button"),
                     ) {
                         Icon(

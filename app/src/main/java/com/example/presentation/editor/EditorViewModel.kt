@@ -419,7 +419,7 @@ class EditorViewModel(
     }
 
     fun setZoom(scale: Float) {
-        _uiState.update { it.copy(zoomScale = scale.coerceIn(0.6f, 3.5f)) }
+        _uiState.update { it.copy(zoomScale = scale.coerceIn(0.5f, 4.5f)) }
     }
 
     fun zoomIn() = setZoom(_uiState.value.zoomScale + 0.25f)
