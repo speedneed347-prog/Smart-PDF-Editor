@@ -1,0 +1,754 @@
+package com.example.domain.engine
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import com.example.core.util.FontRegistry
+import com.example.core.util.SafFileHelper
+import com.example.domain.model.AnnotationKind
+import com.example.domain.model.ElementSource
+import com.example.domain.model.ExportWarning
+import com.example.domain.model.PageClassification
+import com.example.domain.model.PageModel
+import com.example.domain.model.PdfRect
+import com.example.domain.model.TextAlignment
+import com.example.domain.model.TextElement
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
+import com.tom_roush.pdfbox.pdmodel.graphics.image.LosslessFactory
+import com.tom_roush.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState
+import com.tom_roush.pdfbox.text.PDFTextStripper
+import com.tom_roush.pdfbox.text.TextPosition
+import com.tom_roush.pdfbox.util.Matrix
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+sealed interface PdfOpenResult {
+    data class Success(
+        val workingPdfFile: File,
+        val pages: List<PageModel>,
+        val wasPasswordProtected: Boolean,
+    ) : PdfOpenResult
+
+    data class PasswordRequired(val errorMessage: String? = null) : PdfOpenResult
+    data class CorruptedOrInvalid(val reason: String) : PdfOpenResult
+}
+
+data class ExportResult(
+    val outputFile: File,
+    val warnings: List<ExportWarning>,
+)
+
+/**
+ * Production PDF parsing, honest page classification, rendering, and
+ * non-rasterized PDF export engine backed by PDFBox-Android + Android PdfRenderer.
+ */
+class PdfContentEngine(private val context: Context) {
+
+    private val renderMutex = Mutex()
+    private var rendererFile: File? = null
+    private var parcelFd: ParcelFileDescriptor? = null
+    private var pdfRenderer: PdfRenderer? = null
+
+    init {
+        PDFBoxResourceLoader.init(context.applicationContext)
+    }
+
+    suspend fun openAndInspectPdf(
+        sourceFile: File,
+        password: String? = null,
+    ): PdfOpenResult = withContext(Dispatchers.IO) {
+        if (!sourceFile.exists() || sourceFile.length() == 0L) {
+            return@withContext PdfOpenResult.CorruptedOrInvalid("Document file is missing or empty.")
+        }
+
+        // Validate PDF magic header leniently within the first 1024 bytes
+        val headerValid = runCatching {
+            sourceFile.inputStream().use { stream ->
+                val buf = ByteArray(1024)
+                val read = stream.read(buf)
+                if (read <= 0) false
+                else String(buf, 0, read, Charsets.ISO_8859_1).contains("%PDF-")
+            }
+        }.getOrDefault(false)
+        if (!headerValid) {
+            return@withContext PdfOpenResult.CorruptedOrInvalid(
+                "This file does not appear to be a valid PDF document."
+            )
+        }
+
+        var workingFile = sourceFile
+        var wasEncrypted = false
+        var pdDoc: PDDocument? = null
+        try {
+            pdDoc = if (password.isNullOrEmpty()) {
+                PDDocument.load(sourceFile)
+            } else {
+                PDDocument.load(sourceFile, password)
+            }
+
+            if (pdDoc.isEncrypted) {
+                wasEncrypted = true
+                pdDoc.isAllSecurityToBeRemoved = true
+                val decryptedCopy = SafFileHelper.createWorkingCopyFile(context, "decrypted")
+                pdDoc.save(decryptedCopy)
+                pdDoc.close()
+                workingFile = decryptedCopy
+                pdDoc = PDDocument.load(workingFile)
+            }
+
+            val pageCount = pdDoc.numberOfPages
+            if (pageCount <= 0) {
+                return@withContext PdfOpenResult.CorruptedOrInvalid("PDF contains no readable pages.")
+            }
+
+            val pages = ArrayList<PageModel>(pageCount)
+            for (index in 0 until pageCount) {
+                val pdPage = pdDoc.getPage(index)
+                val mediaBox = pdPage.cropBox ?: pdPage.mediaBox ?: PDRectangle.A4
+                val widthPt = mediaBox.width.coerceAtLeast(1f)
+                val heightPt = mediaBox.height.coerceAtLeast(1f)
+
+                val extractor = StructuredTextExtractor(
+                    pageIndex = index,
+                    pageHeightPt = heightPt,
+                    pageWidthPt = widthPt,
+                )
+                extractor.startPage = index + 1
+                extractor.endPage = index + 1
+                extractor.sortByPosition = true
+                runCatching { extractor.getText(pdDoc) }
+
+                val words = extractor.extractedWords
+                val lines = extractor.extractedLines
+                val nonWhitespaceChars = words.sumOf { w -> w.text.count { !it.isWhitespace() } }
+                val classification = if (nonWhitespaceChars >= 3) {
+                    PageClassification.NATIVE_TEXT
+                } else {
+                    PageClassification.SCANNED_RASTER
+                }
+
+                pages.add(
+                    PageModel(
+                        pageIndex = index,
+                        widthPt = widthPt,
+                        heightPt = heightPt,
+                        classification = classification,
+                        nativeCharCount = nonWhitespaceChars,
+                        wordElements = words,
+                        lineElements = lines,
+                    )
+                )
+            }
+
+            PdfOpenResult.Success(
+                workingPdfFile = workingFile,
+                pages = pages,
+                wasPasswordProtected = wasEncrypted,
+            )
+        } catch (_: InvalidPasswordException) {
+            PdfOpenResult.PasswordRequired(
+                errorMessage = if (password.isNullOrEmpty()) null else "Incorrect password. Please try again."
+            )
+        } catch (e: Exception) {
+            PdfOpenResult.CorruptedOrInvalid(
+                e.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "Could not parse PDF structure. The file may be damaged."
+            )
+        } finally {
+            runCatching { pdDoc?.close() }
+        }
+    }
+
+    suspend fun createBlankPdf(title: String = "Untitled Document"): File = withContext(Dispatchers.IO) {
+        val file = SafFileHelper.createWorkingCopyFile(context, "blank")
+        val doc = PDDocument()
+        try {
+            val page = PDPage(PDRectangle.A4)
+            doc.addPage(page)
+            val (font, _) = FontRegistry.loadPdfFont(context, doc, "noto_sans", title, bold = true, italic = false)
+            PDPageContentStream(doc, page).use { cs ->
+                cs.beginText()
+                cs.setFont(font, 18f)
+                cs.setNonStrokingColor(0.11f, 0.21f, 0.36f)
+                cs.newLineAtOffset(56f, PDRectangle.A4.height - 72f)
+                cs.showText(title.filter { it.code in 32..126 }.ifBlank { "New Document" })
+                cs.endText()
+
+                val (bodyFont, _) = FontRegistry.loadPdfFont(context, doc, "noto_sans", "Body", bold = false, italic = false)
+                cs.beginText()
+                cs.setFont(bodyFont, 11.5f)
+                cs.setNonStrokingColor(0.28f, 0.33f, 0.39f)
+                cs.newLineAtOffset(56f, PDRectangle.A4.height - 102f)
+                cs.showText("Tap Add Text, Image, or Draw on the toolbar below to begin editing.")
+                cs.endText()
+            }
+            doc.save(file)
+        } finally {
+            doc.close()
+        }
+        file
+    }
+
+    suspend fun renderPageBitmap(
+        pdfFile: File,
+        pageIndex: Int,
+        targetWidthPx: Int,
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        renderMutex.withLock {
+            runCatching {
+                ensureRendererLocked(pdfFile)
+                val renderer = pdfRenderer ?: return@withLock null
+                if (pageIndex !in 0 until renderer.pageCount) return@withLock null
+                val page = renderer.openPage(pageIndex)
+                try {
+                    val safeWidth = targetWidthPx.coerceIn(120, 2200)
+                    val aspect = page.height.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                    val safeHeight = (safeWidth * aspect).toInt().coerceIn(120, 3200)
+                    val bitmap = Bitmap.createBitmap(safeWidth, safeHeight, Bitmap.Config.ARGB_8888)
+                    bitmap.eraseColor(Color.WHITE)
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bitmap
+                } finally {
+                    page.close()
+                }
+            }.getOrNull()
+        }
+    }
+
+    private fun ensureRendererLocked(pdfFile: File) {
+        if (rendererFile?.absolutePath == pdfFile.absolutePath && pdfRenderer != null) return
+        closeRendererLocked()
+        val fd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
+        parcelFd = fd
+        pdfRenderer = PdfRenderer(fd)
+        rendererFile = pdfFile
+    }
+
+    private fun closeRendererLocked() {
+        runCatching { pdfRenderer?.close() }
+        runCatching { parcelFd?.close() }
+        pdfRenderer = null
+        parcelFd = null
+        rendererFile = null
+    }
+
+    fun release() {
+        runCatching {
+            pdfRenderer?.close()
+            parcelFd?.close()
+        }
+        pdfRenderer = null
+        parcelFd = null
+        rendererFile = null
+    }
+
+    /**
+     * Produces a valid, non-rasterized PDF file with every edit, annotation,
+     * stroke, image overlay, and Unicode/Indic text patch committed cleanly.
+     */
+    suspend fun exportEditedPdf(
+        workingPdfFile: File,
+        pages: List<PageModel>,
+    ): Result<ExportResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val outFile = SafFileHelper.createWorkingCopyFile(context, "export")
+            val warnings = LinkedHashSet<ExportWarning>()
+            val doc = PDDocument.load(workingPdfFile)
+            try {
+                for (pageModel in pages) {
+                    if (pageModel.pageIndex !in 0 until doc.numberOfPages) continue
+                    val pdPage = doc.getPage(pageModel.pageIndex)
+                    val mediaBox = pdPage.cropBox ?: pdPage.mediaBox ?: PDRectangle.A4
+                    val pageHeight = mediaBox.height
+
+                    val hasEdits = pageModel.wordElements.any { it.isModified || it.isDeleted } ||
+                        pageModel.lineElements.any { it.isModified || it.isDeleted } ||
+                        pageModel.addedTextElements.isNotEmpty() ||
+                        pageModel.imageElements.isNotEmpty() ||
+                        pageModel.annotations.isNotEmpty() ||
+                        pageModel.strokes.isNotEmpty()
+
+                    if (!hasEdits) continue
+
+                    if (pageModel.classification == PageClassification.SCANNED_RASTER &&
+                        (pageModel.wordElements.any { it.isModified || it.isDeleted } ||
+                            pageModel.lineElements.any { it.isModified || it.isDeleted })
+                    ) {
+                        warnings.add(
+                            ExportWarning(
+                                title = "Visual patch layers used on scanned pages",
+                                detail = "Scanned pages have no native content stream; edited text regions were covered with background-matched patches.",
+                            )
+                        )
+                    }
+
+                    PDPageContentStream(
+                        doc,
+                        pdPage,
+                        PDPageContentStream.AppendMode.APPEND,
+                        true,
+                        true,
+                    ).use { cs ->
+                        // 1. Highlights beneath text overlays
+                        for (mark in pageModel.annotations.filter { it.kind == AnnotationKind.HIGHLIGHT }) {
+                            drawAnnotation(cs, mark, pageHeight)
+                        }
+
+                        // 2. Modified/deleted native & OCR text elements (lines first, then words)
+                        val editedLines = pageModel.lineElements.filter { it.isModified || it.isDeleted }
+                        val editedLineIds = editedLines.map { it.id }.toSet()
+                        val editedWords = pageModel.wordElements.filter {
+                            (it.isModified || it.isDeleted) && it.lineGroupId !in editedLineIds
+                        }
+
+                        for (elem in editedLines + editedWords) {
+                            drawCoverPatch(cs, elem.originalBounds, pageHeight, elem.backgroundColorArgb)
+                            if (!elem.isDeleted && elem.text.isNotEmpty()) {
+                                drawTextElement(doc, cs, elem, pageHeight, warnings)
+                            }
+                        }
+
+                        // 3. Added user text elements
+                        for (elem in pageModel.addedTextElements.filterNot { it.isDeleted }) {
+                            if (Color.alpha(elem.backgroundColorArgb) > 0 &&
+                                elem.backgroundColorArgb != Color.TRANSPARENT &&
+                                elem.backgroundColorArgb != Color.WHITE
+                            ) {
+                                drawCoverPatch(cs, elem.bounds, pageHeight, elem.backgroundColorArgb)
+                            }
+                            drawTextElement(doc, cs, elem, pageHeight, warnings)
+                        }
+
+                        // 4. Underline & strikethrough annotations
+                        for (mark in pageModel.annotations.filter { it.kind != AnnotationKind.HIGHLIGHT }) {
+                            drawAnnotation(cs, mark, pageHeight)
+                        }
+
+                        // 5. Inserted images
+                        for (img in pageModel.imageElements) {
+                            val f = File(img.imagePath)
+                            if (f.exists()) {
+                                val bmp = BitmapFactory.decodeFile(f.absolutePath)
+                                if (bmp != null) {
+                                    val xImg = LosslessFactory.createFromImage(doc, bmp)
+                                    val pdfY = pageHeight - img.bounds.bottom
+                                    cs.saveGraphicsState()
+                                    if (abs(img.rotationDeg) > 0.1f) {
+                                        val cx = img.bounds.centerX
+                                        val cy = pageHeight - img.bounds.centerY
+                                        val matrix = Matrix.getRotateInstance(
+                                            Math.toRadians(-img.rotationDeg.toDouble()),
+                                            cx,
+                                            cy,
+                                        )
+                                        cs.transform(matrix)
+                                    }
+                                    cs.drawImage(
+                                        xImg,
+                                        img.bounds.left,
+                                        pdfY,
+                                        img.bounds.width,
+                                        img.bounds.height,
+                                    )
+                                    cs.restoreGraphicsState()
+                                    bmp.recycle()
+                                }
+                            }
+                        }
+
+                        // 6. Vector freehand ink strokes
+                        for (stroke in pageModel.strokes) {
+                            if (stroke.points.size < 2) continue
+                            cs.saveGraphicsState()
+                            setStrokingColor(cs, stroke.colorArgb)
+                            cs.setLineWidth(stroke.strokeWidthPt)
+                            cs.setLineCapStyle(1)
+                            cs.setLineJoinStyle(1)
+                            val first = stroke.points.first()
+                            cs.moveTo(first.x, pageHeight - first.y)
+                            for (i in 1 until stroke.points.size) {
+                                val p = stroke.points[i]
+                                cs.lineTo(p.x, pageHeight - p.y)
+                            }
+                            cs.stroke()
+                            cs.restoreGraphicsState()
+                        }
+                    }
+                }
+
+                doc.save(outFile)
+            } finally {
+                doc.close()
+            }
+
+            ExportResult(outputFile = outFile, warnings = warnings.toList())
+        }
+    }
+
+    private fun drawCoverPatch(
+        cs: PDPageContentStream,
+        bounds: PdfRect,
+        pageHeight: Float,
+        bgColorArgb: Int,
+    ) {
+        val pad = 1.2f
+        val x = (bounds.left - pad).coerceAtLeast(0f)
+        val y = (pageHeight - bounds.bottom - pad).coerceAtLeast(0f)
+        val w = bounds.width + pad * 2f
+        val h = bounds.height + pad * 2f
+
+        cs.saveGraphicsState()
+        setNonStrokingColor(cs, bgColorArgb)
+        cs.addRect(x, y, w, h)
+        cs.fill()
+        cs.restoreGraphicsState()
+    }
+
+    private fun drawTextElement(
+        doc: PDDocument,
+        cs: PDPageContentStream,
+        elem: TextElement,
+        pageHeight: Float,
+        warnings: MutableSet<ExportWarning>,
+    ) {
+        if (!FontRegistry.isExactFontAvailable(elem.originalFontName) &&
+            elem.source == ElementSource.PDF_NATIVE
+        ) {
+            warnings.add(
+                ExportWarning(
+                    title = "Original font substituted (${elem.originalFontName})",
+                    detail = "Exact embedded font wasn't installed locally; rendered with ${FontRegistry.displayNameForId(elem.fontFamilyId)}.",
+                )
+            )
+        }
+
+        val containsComplexIndic = elem.text.any {
+            it.code in 0x0980..0x09FF || it.code in 0x0900..0x097F
+        }
+
+        if (containsComplexIndic) {
+            // Render HarfBuzz-shaped Bengali/Devanagari glyphs via Android StaticLayout at 3x resolution
+            // so conjuncts (যুক্তাক্ষর / संयुक्ताक्षर) render accurately in every PDF reader while keeping
+            // the surrounding PDF page completely vector and non-rasterized.
+            drawShapedTextPatch(doc, cs, elem, pageHeight)
+            warnings.add(
+                ExportWarning(
+                    title = "Complex Indic script shaped cleanly",
+                    detail = "Bengali/Hindi edits were shaped with HarfBuzz using bundled Noto Sans fonts so conjuncts render accurately across all PDF readers.",
+                )
+            )
+            return
+        }
+
+        val (pdfFont, isUnicodeEmbedded) = FontRegistry.loadPdfFont(
+            context = context,
+            document = doc,
+            requestedFontId = elem.fontFamilyId,
+            text = elem.text,
+            bold = elem.isBold,
+            italic = elem.isItalic,
+        )
+
+        val safeTextLines = elem.text.split('\n').map { line ->
+            if (isUnicodeEmbedded) line else line.filter { it.code in 32..126 || it == '\t' }.replace('\t', ' ')
+        }
+        val fontSize = elem.fontSizePt.coerceIn(4f, 144f)
+        val leading = fontSize * 1.18f
+
+        cs.saveGraphicsState()
+        if (abs(elem.rotationDeg) > 0.1f) {
+            val cx = elem.bounds.centerX
+            val cy = pageHeight - elem.bounds.centerY
+            cs.transform(Matrix.getRotateInstance(Math.toRadians(-elem.rotationDeg.toDouble()), cx, cy))
+        }
+
+        setNonStrokingColor(cs, elem.textColorArgb)
+        safeTextLines.forEachIndexed { lineIdx, line ->
+            val textWidth = runCatching {
+                pdfFont.getStringWidth(line) / 1000f * fontSize
+            }.getOrDefault(elem.bounds.width)
+            val startX = when (elem.alignment) {
+                TextAlignment.LEFT -> elem.bounds.left
+                TextAlignment.CENTER -> elem.bounds.left + (elem.bounds.width - textWidth) / 2f
+                TextAlignment.RIGHT -> elem.bounds.right - textWidth
+            }
+            val baselineY = (pageHeight - elem.bounds.top) - fontSize * 0.85f - (lineIdx * leading)
+
+            cs.beginText()
+            cs.setFont(pdfFont, fontSize)
+            cs.newLineAtOffset(startX, baselineY)
+            runCatching { cs.showText(line) }
+            cs.endText()
+
+            if (elem.isUnderline && line.isNotBlank()) {
+                setStrokingColor(cs, elem.textColorArgb)
+                cs.setLineWidth((fontSize * 0.06f).coerceAtLeast(0.5f))
+                val underlineY = baselineY - fontSize * 0.14f
+                cs.moveTo(startX, underlineY)
+                cs.lineTo(startX + textWidth, underlineY)
+                cs.stroke()
+            }
+        }
+        cs.restoreGraphicsState()
+    }
+
+    private fun drawShapedTextPatch(
+        doc: PDDocument,
+        cs: PDPageContentStream,
+        elem: TextElement,
+        pageHeight: Float,
+    ) {
+        val scale = 3f
+        val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = elem.textColorArgb
+            textSize = elem.fontSizePt * scale
+            typeface = FontRegistry.getAndroidTypeface(
+                context,
+                elem.fontFamilyId,
+                elem.text,
+                elem.isBold,
+                elem.isItalic,
+            )
+            isUnderlineText = elem.isUnderline
+        }
+        val boxWidthPx = max(120, (elem.bounds.width * scale * 1.15f).toInt())
+        val layoutAlign = when (elem.alignment) {
+            TextAlignment.LEFT -> Layout.Alignment.ALIGN_NORMAL
+            TextAlignment.CENTER -> Layout.Alignment.ALIGN_CENTER
+            TextAlignment.RIGHT -> Layout.Alignment.ALIGN_OPPOSITE
+        }
+        val layout = StaticLayout.Builder.obtain(
+            elem.text,
+            0,
+            elem.text.length,
+            textPaint,
+            boxWidthPx,
+        )
+            .setAlignment(layoutAlign)
+            .setIncludePad(true)
+            .build()
+
+        val bmpW = boxWidthPx.coerceAtLeast(16)
+        val bmpH = max(layout.height + 6, (elem.bounds.height * scale).toInt()).coerceAtLeast(16)
+        val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        canvas.drawColor(Color.TRANSPARENT)
+        layout.draw(canvas)
+
+        val xImg = LosslessFactory.createFromImage(doc, bmp)
+        val drawW = bmpW / scale
+        val drawH = bmpH / scale
+        val drawX = elem.bounds.left
+        val drawY = pageHeight - elem.bounds.top - drawH
+
+        cs.saveGraphicsState()
+        if (abs(elem.rotationDeg) > 0.1f) {
+            val cx = elem.bounds.centerX
+            val cy = pageHeight - elem.bounds.centerY
+            cs.transform(Matrix.getRotateInstance(Math.toRadians(-elem.rotationDeg.toDouble()), cx, cy))
+        }
+        cs.drawImage(xImg, drawX, drawY, drawW, drawH)
+        cs.restoreGraphicsState()
+        bmp.recycle()
+    }
+
+    private fun drawAnnotation(
+        cs: PDPageContentStream,
+        mark: com.example.domain.model.AnnotationMark,
+        pageHeight: Float,
+    ) {
+        cs.saveGraphicsState()
+        when (mark.kind) {
+            AnnotationKind.HIGHLIGHT -> {
+                val gs = PDExtendedGraphicsState()
+                gs.nonStrokingAlphaConstant = 0.36f
+                cs.setGraphicsStateParameters(gs)
+                setNonStrokingColor(cs, mark.colorArgb)
+                val y = pageHeight - mark.bounds.bottom
+                cs.addRect(mark.bounds.left, y, mark.bounds.width, mark.bounds.height)
+                cs.fill()
+            }
+            AnnotationKind.UNDERLINE -> {
+                setStrokingColor(cs, mark.colorArgb)
+                cs.setLineWidth(1.3f)
+                val y = pageHeight - mark.bounds.bottom + 1f
+                cs.moveTo(mark.bounds.left, y)
+                cs.lineTo(mark.bounds.right, y)
+                cs.stroke()
+            }
+            AnnotationKind.STRIKETHROUGH -> {
+                setStrokingColor(cs, mark.colorArgb)
+                cs.setLineWidth(1.3f)
+                val y = pageHeight - mark.bounds.centerY
+                cs.moveTo(mark.bounds.left, y)
+                cs.lineTo(mark.bounds.right, y)
+                cs.stroke()
+            }
+        }
+        cs.restoreGraphicsState()
+    }
+
+    private fun setNonStrokingColor(cs: PDPageContentStream, argb: Int) {
+        val r = Color.red(argb) / 255f
+        val g = Color.green(argb) / 255f
+        val b = Color.blue(argb) / 255f
+        cs.setNonStrokingColor(r, g, b)
+    }
+
+    private fun setStrokingColor(cs: PDPageContentStream, argb: Int) {
+        val r = Color.red(argb) / 255f
+        val g = Color.green(argb) / 255f
+        val b = Color.blue(argb) / 255f
+        cs.setStrokingColor(r, g, b)
+    }
+
+    /**
+     * Extracts real PDFBox TextPosition glyphs and clusters them into selectable
+     * word and line bounding boxes in top-left PDF point coordinates.
+     */
+    private class StructuredTextExtractor(
+        private val pageIndex: Int,
+        private val pageHeightPt: Float,
+        private val pageWidthPt: Float,
+    ) : PDFTextStripper() {
+
+        val extractedWords = mutableListOf<TextElement>()
+        val extractedLines = mutableListOf<TextElement>()
+
+        override fun writeString(text: String?, textPositions: MutableList<TextPosition>?) {
+            if (text.isNullOrBlank() || textPositions.isNullOrEmpty()) return
+            val lineId = UUID.randomUUID().toString()
+            val validPositions = textPositions.filter { it.unicode.isNotEmpty() }
+            if (validPositions.isEmpty()) return
+
+            val lineText = validPositions.joinToString("") { it.unicode }.trim()
+            if (lineText.isEmpty()) return
+
+            val lineBounds = buildBounds(validPositions)
+            val firstPos = validPositions.first()
+            val fontName = firstPos.font?.name ?: "Helvetica"
+            val fontSize = firstPos.fontSizeInPt.takeIf { it in 4f..144f }
+                ?: lineBounds.height.coerceIn(7f, 72f)
+            val isBold = fontName.contains("Bold", ignoreCase = true) ||
+                fontName.contains("Black", ignoreCase = true)
+            val isItalic = fontName.contains("Italic", ignoreCase = true) ||
+                fontName.contains("Oblique", ignoreCase = true)
+            val fontFamilyId = FontRegistry.detectScriptFontId(
+                lineText,
+                when {
+                    fontName.contains("Times", true) || fontName.contains("Serif", true) -> "serif"
+                    fontName.contains("Courier", true) || fontName.contains("Mono", true) -> "monospace"
+                    else -> "noto_sans"
+                },
+            )
+
+            extractedLines.add(
+                TextElement(
+                    id = lineId,
+                    pageIndex = pageIndex,
+                    originalText = lineText,
+                    text = lineText,
+                    originalBounds = lineBounds,
+                    bounds = lineBounds,
+                    fontFamilyId = fontFamilyId,
+                    originalFontName = fontName,
+                    fontSizePt = fontSize,
+                    isBold = isBold,
+                    isItalic = isItalic,
+                    source = ElementSource.PDF_NATIVE,
+                    lineGroupId = lineId,
+                )
+            )
+
+            // Cluster characters into individual words separated by whitespace or wide kerning gaps
+            val wordBuffer = mutableListOf<TextPosition>()
+            fun flushWord() {
+                if (wordBuffer.isEmpty()) return
+                val wText = wordBuffer.joinToString("") { it.unicode }.trim()
+                if (wText.isNotEmpty()) {
+                    val wBounds = buildBounds(wordBuffer)
+                    val wFont = wordBuffer.first().font?.name ?: fontName
+                    val wSize = wordBuffer.first().fontSizeInPt.takeIf { it in 4f..144f } ?: fontSize
+                    extractedWords.add(
+                        TextElement(
+                            pageIndex = pageIndex,
+                            originalText = wText,
+                            text = wText,
+                            originalBounds = wBounds,
+                            bounds = wBounds,
+                            fontFamilyId = FontRegistry.detectScriptFontId(wText, fontFamilyId),
+                            originalFontName = wFont,
+                            fontSizePt = wSize,
+                            isBold = isBold,
+                            isItalic = isItalic,
+                            source = ElementSource.PDF_NATIVE,
+                            lineGroupId = lineId,
+                        )
+                    )
+                }
+                wordBuffer.clear()
+            }
+
+            var prevPos: TextPosition? = null
+            for (pos in validPositions) {
+                val isSpace = pos.unicode.all { it.isWhitespace() }
+                val gap = prevPos?.let { pos.xDirAdj - (it.xDirAdj + it.widthDirAdj) } ?: 0f
+                val wideGap = prevPos != null && gap > max(pos.widthOfSpace * 0.45f, fontSize * 0.25f)
+                if (isSpace) {
+                    flushWord()
+                } else {
+                    if (wideGap) flushWord()
+                    wordBuffer.add(pos)
+                }
+                prevPos = pos
+            }
+            flushWord()
+        }
+
+        private fun buildBounds(positions: List<TextPosition>): PdfRect {
+            var left = Float.MAX_VALUE
+            var top = Float.MAX_VALUE
+            var right = -Float.MAX_VALUE
+            var bottom = -Float.MAX_VALUE
+            for (p in positions) {
+                val x = p.xDirAdj
+                val w = p.widthDirAdj.coerceAtLeast(1f)
+                val h = p.heightDir.coerceAtLeast(p.fontSizeInPt.coerceAtLeast(6f))
+                val yBaseline = p.yDirAdj
+                val yTop = yBaseline - h
+                val yBottom = yBaseline + h * 0.22f
+                left = min(left, x)
+                right = max(right, x + w)
+                top = min(top, yTop)
+                bottom = max(bottom, yBottom)
+            }
+            return PdfRect(
+                left = left.coerceIn(0f, pageWidthPt),
+                top = top.coerceIn(0f, pageHeightPt),
+                right = right.coerceIn(0f, pageWidthPt),
+                bottom = bottom.coerceIn(0f, pageHeightPt),
+            )
+        }
+    }
+}

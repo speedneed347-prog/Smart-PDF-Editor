@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">Smart PDF Editor</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_undo">Undo last edit</string>
+    <string name="cd_redo">Redo last undone edit</string>
+    <string name="cd_export">Export document</string>
+    <string name="cd_thumbnails">Toggle page thumbnails</string>
+    <string name="cd_zoom_in">Zoom in</string>
+    <string name="cd_zoom_out">Zoom out</string>
+    <string name="cd_prev_page">Previous page</string>
+    <string name="cd_next_page">Next page</string>
+    <string name="cd_close">Close</string>
+    <string name="cd_delete">Delete selected item</string>
+    <string name="cd_import_doc">Import document</string>
+    <string name="cd_create_blank">Create blank document</string>
+    <string name="cd_remove_recent">Remove from recent list</string>
+    <string name="cd_document_preview">Document page preview</string>
+    <string name="cd_pick_color">Select color</string>
+    <string name="cd_toggle_theme">Toggle dark mode</string>
+</resources>

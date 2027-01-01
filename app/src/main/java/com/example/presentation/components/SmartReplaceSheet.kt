@@ -1,0 +1,588 @@
+package com.example.presentation.components
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.FormatAlignLeft
+import androidx.compose.material.icons.automirrored.outlined.FormatAlignRight
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.FormatAlignCenter
+import androidx.compose.material.icons.outlined.FormatBold
+import androidx.compose.material.icons.outlined.FormatItalic
+import androidx.compose.material.icons.outlined.FormatUnderlined
+import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.RotateRight
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.core.ui.theme.DocumentColorSwatches
+import com.example.core.ui.theme.fontFamilyForText
+import com.example.core.ui.theme.tabular
+import com.example.core.util.FontRegistry
+import com.example.domain.model.ElementSource
+import com.example.domain.model.TextAlignment
+import com.example.domain.model.TextElement
+
+private val BgMatchSwatches = listOf(
+    0xFFFFFFFF.toInt(), // Pure White
+    0xFFFBF9F4.toInt(), // Warm Paper
+    0xFFF1F5F9.toInt(), // Cool Tint
+    0xFFFEF9C3.toInt(), // Cream Note
+    0xFF1F2937.toInt(), // Dark Band
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SmartReplaceSheet(
+    element: TextElement,
+    onDismiss: () -> Unit,
+    onApply: (TextElement) -> Unit,
+    onDelete: (TextElement) -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val haptics = LocalHapticFeedback.current
+
+    var draftText by remember(element.id) { mutableStateOf(element.text) }
+    var fontId by remember(element.id) { mutableStateOf(element.fontFamilyId) }
+    var fontSizePt by remember(element.id) { mutableFloatStateOf(element.fontSizePt.coerceIn(7f, 48f)) }
+    var isBold by remember(element.id) { mutableStateOf(element.isBold) }
+    var isItalic by remember(element.id) { mutableStateOf(element.isItalic) }
+    var isUnderline by remember(element.id) { mutableStateOf(element.isUnderline) }
+    var alignment by remember(element.id) { mutableStateOf(element.alignment) }
+    var textColorArgb by remember(element.id) { mutableIntStateOf(element.textColorArgb) }
+    var bgColorArgb by remember(element.id) { mutableIntStateOf(element.backgroundColorArgb) }
+    var rotationDeg by remember(element.id) { mutableFloatStateOf(element.rotationDeg) }
+    var showEmptyError by remember { mutableStateOf(false) }
+
+    val previewFontFamily = fontFamilyForText(draftText, fontId)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 24.dp),
+        ) {
+            // Header with honest engine mode subtitle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (element.source == ElementSource.USER_ADDED) {
+                            "Edit Inserted Text"
+                        } else {
+                            "Smart Text Replace"
+                        },
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Surface(
+                        color = if (element.requiresPatchLayer) {
+                            MaterialTheme.colorScheme.tertiaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        },
+                        shape = RoundedCornerShape(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Layers,
+                                contentDescription = null,
+                                tint = if (element.requiresPatchLayer) {
+                                    MaterialTheme.colorScheme.onTertiaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                },
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = element.engineSubtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (element.requiresPatchLayer) {
+                                    MaterialTheme.colorScheme.onTertiaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                },
+                            )
+                        }
+                    }
+                }
+                if (element.source != ElementSource.USER_ADDED || element.text.isNotEmpty()) {
+                    IconButton(
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onDelete(element)
+                        },
+                        modifier = Modifier.testTag("replace_sheet_delete_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteOutline,
+                            contentDescription = "Delete text",
+                            tint = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Editable OutlinedTextField supporting Bengali, English, and Hindi
+            OutlinedTextField(
+                value = draftText,
+                onValueChange = {
+                    draftText = it
+                    if (showEmptyError && it.isNotBlank()) showEmptyError = false
+                },
+                label = { Text("Replacement text (English / বাংলা / हिन्दी)") },
+                isError = showEmptyError,
+                supportingText = if (showEmptyError) {
+                    { Text("Enter text to apply, or tap the delete icon to erase this region.") }
+                } else {
+                    {
+                        Text(
+                            text = "Original: \"${element.originalText.take(48)}\"",
+                            maxLines = 1,
+                        )
+                    }
+                },
+                textStyle = TextStyle(
+                    fontFamily = previewFontFamily,
+                    fontSize = 15.sp,
+                ),
+                minLines = 2,
+                maxLines = 5,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("replace_text_input"),
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Live document-style preview strip
+            Text(
+                text = "Live Preview",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(bgColorArgb))
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+                Text(
+                    text = draftText.ifBlank { " " },
+                    style = TextStyle(
+                        fontFamily = previewFontFamily,
+                        fontSize = fontSizePt.coerceIn(9f, 28f).sp,
+                        fontWeight = if (isBold) FontWeight.Bold else FontWeight.Normal,
+                        fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                        textDecoration = if (isUnderline) TextDecoration.Underline else TextDecoration.None,
+                        color = Color(textColorArgb),
+                        textAlign = when (alignment) {
+                            TextAlignment.LEFT -> TextAlign.Start
+                            TextAlignment.CENTER -> TextAlign.Center
+                            TextAlignment.RIGHT -> TextAlign.End
+                        },
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Font size slider with tabular numeral readout
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Font Size",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = String.format("%.1f pt", fontSizePt),
+                    style = MaterialTheme.typography.labelLarge.tabular(),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Slider(
+                value = fontSizePt,
+                onValueChange = { fontSizePt = it },
+                valueRange = 7f..48f,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("font_size_slider"),
+            )
+
+            // Font family selector strip
+            Text(
+                text = "Font Family",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FontRegistry.availableFonts.forEach { option ->
+                    FilterChip(
+                        selected = fontId == option.id,
+                        onClick = { fontId = option.id },
+                        label = {
+                            Text(
+                                text = option.displayName,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        },
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Style toggles (B/I/U) + Alignment icons + Rotation (for added text)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = isBold,
+                        onClick = { isBold = !isBold },
+                        label = {
+                            Icon(
+                                imageVector = Icons.Outlined.FormatBold,
+                                contentDescription = "Bold",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        modifier = Modifier.testTag("style_bold_chip"),
+                    )
+                    FilterChip(
+                        selected = isItalic,
+                        onClick = { isItalic = !isItalic },
+                        label = {
+                            Icon(
+                                imageVector = Icons.Outlined.FormatItalic,
+                                contentDescription = "Italic",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        modifier = Modifier.testTag("style_italic_chip"),
+                    )
+                    FilterChip(
+                        selected = isUnderline,
+                        onClick = { isUnderline = !isUnderline },
+                        label = {
+                            Icon(
+                                imageVector = Icons.Outlined.FormatUnderlined,
+                                contentDescription = "Underline",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        modifier = Modifier.testTag("style_underline_chip"),
+                    )
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { alignment = TextAlignment.LEFT }) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.FormatAlignLeft,
+                            contentDescription = "Align left",
+                            tint = if (alignment == TextAlignment.LEFT) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    IconButton(onClick = { alignment = TextAlignment.CENTER }) {
+                        Icon(
+                            imageVector = Icons.Outlined.FormatAlignCenter,
+                            contentDescription = "Align center",
+                            tint = if (alignment == TextAlignment.CENTER) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    IconButton(onClick = { alignment = TextAlignment.RIGHT }) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.FormatAlignRight,
+                            contentDescription = "Align right",
+                            tint = if (alignment == TextAlignment.RIGHT) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+
+            if (element.source == ElementSource.USER_ADDED) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Outlined.RotateRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Rotation",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    Text(
+                        text = String.format("%.0f°", rotationDeg),
+                        style = MaterialTheme.typography.labelMedium.tabular(),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Slider(
+                    value = rotationDeg,
+                    onValueChange = { rotationDeg = it },
+                    valueRange = -180f..180f,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Text ink color palette
+            Text(
+                text = "Text Color",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                DocumentColorSwatches.forEach { swatch ->
+                    val argb = swatch.toArgb()
+                    val selected = (textColorArgb and 0xFFFFFF) == (argb and 0xFFFFFF)
+                    ColorSwatchCircle(
+                        color = swatch,
+                        selected = selected,
+                        onClick = { textColorArgb = argb },
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Background match color palette (with auto-sampled current swatch first)
+            Text(
+                text = "Background Match Patch Color",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            val bgPalette = remember(element.backgroundColorArgb) {
+                (listOf(element.backgroundColorArgb) + BgMatchSwatches).distinct()
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                bgPalette.forEach { argb ->
+                    val selected = (bgColorArgb and 0xFFFFFF) == (argb and 0xFFFFFF)
+                    ColorSwatchCircle(
+                        color = Color(argb),
+                        selected = selected,
+                        onClick = { bgColorArgb = argb },
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            // Action footer
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("replace_sheet_cancel_button"),
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = {
+                        if (draftText.isBlank()) {
+                            showEmptyError = true
+                            return@Button
+                        }
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        val updated = element.copy(
+                            text = draftText,
+                            fontFamilyId = FontRegistry.detectScriptFontId(draftText, fontId),
+                            fontSizePt = fontSizePt,
+                            isBold = isBold,
+                            isItalic = isItalic,
+                            isUnderline = isUnderline,
+                            alignment = alignment,
+                            textColorArgb = textColorArgb,
+                            backgroundColorArgb = bgColorArgb,
+                            rotationDeg = rotationDeg,
+                            isModified = true,
+                            isDeleted = false,
+                        )
+                        onApply(updated)
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("replace_sheet_apply_button"),
+                ) {
+                    Text("Apply")
+                }
+            }
+
+            if (element.source != ElementSource.USER_ADDED) {
+                Spacer(modifier = Modifier.height(6.dp))
+                TextButton(
+                    onClick = {
+                        draftText = element.originalText
+                        fontId = element.fontFamilyId
+                        fontSizePt = element.fontSizePt
+                        isBold = element.isBold
+                        isItalic = element.isItalic
+                        isUnderline = element.isUnderline
+                        textColorArgb = element.textColorArgb
+                        bgColorArgb = element.backgroundColorArgb
+                    },
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                ) {
+                    Text("Reset to original text")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ColorSwatchCircle(
+    color: Color,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val luminance = 0.299f * color.red + 0.587f * color.green + 0.114f * color.blue
+    val checkTint = if (luminance > 0.6f) Color.Black else Color.White
+
+    Box(
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(color)
+            .border(
+                width = if (selected) 2.dp else 1.dp,
+                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                shape = CircleShape,
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (selected) {
+            Icon(
+                imageVector = Icons.Outlined.Check,
+                contentDescription = "Selected color",
+                tint = checkTint,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
