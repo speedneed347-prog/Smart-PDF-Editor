@@ -55,6 +55,7 @@ object FontRegistry {
     /**
      * Resolves an Android Typeface for accurate glyph shaping (including Bengali/Devanagari
      * conjuncts via HarfBuzz inside StaticLayout/Canvas) when rendering previews or patches.
+     * Reuses an extracted embedded PDF font directly when available and covering all glyphs.
      */
     fun getAndroidTypeface(
         context: Context,
@@ -62,7 +63,21 @@ object FontRegistry {
         text: String,
         bold: Boolean,
         italic: Boolean,
+        embeddedFontPath: String? = null,
     ): Typeface {
+        val hasIndic = text.any { it.code in 0x0980..0x09FF || it.code in 0x0900..0x097F }
+        if (!embeddedFontPath.isNullOrBlank() && !hasIndic) {
+            val file = File(embeddedFontPath)
+            if (file.exists() && file.length() > 256L) {
+                runCatching {
+                    val embedded = Typeface.createFromFile(file)
+                    if (com.example.domain.engine.TypographyEngine.typefaceCoversText(embedded, text)) {
+                        return embedded
+                    }
+                }
+            }
+        }
+
         val effectiveId = detectScriptFontId(text, fontId)
         val style = when {
             bold && italic -> Typeface.BOLD_ITALIC
@@ -82,9 +97,9 @@ object FontRegistry {
     }
 
     /**
-     * Loads a PDFBox font into the target PDDocument. Automatically switches to
-     * embedded PDType0Font whenever text contains non-ASCII / Indic characters
-     * so exported PDFs stay readable in standard PDF viewers.
+     * Loads a PDFBox font into the target PDDocument. Prefers reusing an extracted
+     * embedded PDF TrueType font if it encodes the replacement text cleanly (including ₹),
+     * otherwise selects matched bundled PDType0Font for Unicode/Indic or standard Type1.
      */
     fun loadPdfFont(
         context: Context,
@@ -93,11 +108,25 @@ object FontRegistry {
         text: String,
         bold: Boolean,
         italic: Boolean,
+        embeddedFontPath: String? = null,
     ): Pair<PDFont, Boolean> {
         val scriptId = detectScriptFontId(text, requestedFontId)
-        val needsUnicode = requiresUnicodeEmbedding(text) ||
-            scriptId == "noto_sans_bengali" ||
-            scriptId == "noto_sans_devanagari"
+        val hasIndic = scriptId == "noto_sans_bengali" || scriptId == "noto_sans_devanagari"
+
+        // 1. Reuse extracted embedded PDF font if valid and covers every character
+        if (!embeddedFontPath.isNullOrBlank() && !hasIndic) {
+            val file = File(embeddedFontPath)
+            if (file.exists() && file.length() > 256L) {
+                runCatching {
+                    val embedded = PDType0Font.load(document, file)
+                    // Verify encoding succeeds for all characters (rejects subsetted fonts missing new glyphs)
+                    embedded.encode(text.replace('\n', ' '))
+                    return embedded to true
+                }
+            }
+        }
+
+        val needsUnicode = requiresUnicodeEmbedding(text) || hasIndic
 
         if (!needsUnicode) {
             val stdFont = when (requestedFontId) {

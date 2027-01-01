@@ -27,23 +27,26 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.DocumentScanner
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Image
-import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -71,6 +74,8 @@ import com.example.R
 import com.example.core.ui.theme.tabular
 import com.example.core.util.SafFileHelper
 import com.example.data.db.RecentDocEntity
+import com.example.domain.engine.OcrModelStatus
+import com.example.domain.engine.OcrModelsState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -86,6 +91,7 @@ fun HomeScreen(
     val recentDocs by viewModel.recentDocuments.collectAsStateWithLifecycle()
     val darkPref by viewModel.darkModePreference.collectAsStateWithLifecycle()
     val isBengaliReady by viewModel.isBengaliModelInstalled.collectAsStateWithLifecycle()
+    val ocrModelsState by viewModel.ocrModelsState.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val isDark = darkPref ?: isSystemInDarkTheme()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -264,10 +270,12 @@ fun HomeScreen(
                     }
                 }
 
-                // Offline OCR Engine readiness strip
+                // Offline OCR Engine readiness & automatic download strip
                 item(key = "ocr_status") {
                     OcrStatusCard(
-                        isBengaliModelInstalled = isBengaliReady,
+                        modelsState = ocrModelsState,
+                        isBengaliFallbackInstalled = isBengaliReady,
+                        onRetryDownloads = { viewModel.retryOcrModelDownloads() },
                         onImportBengaliData = {
                             importTrainedDataLauncher.launch(arrayOf("*/*"))
                         },
@@ -385,9 +393,26 @@ private fun QuickActionTile(
 
 @Composable
 private fun OcrStatusCard(
-    isBengaliModelInstalled: Boolean,
+    modelsState: OcrModelsState,
+    isBengaliFallbackInstalled: Boolean,
+    onRetryDownloads: () -> Unit,
     onImportBengaliData: () -> Unit,
 ) {
+    val bengaliStatus = if (isBengaliFallbackInstalled) {
+        OcrModelStatus.Ready
+    } else {
+        modelsState.bengali
+    }
+    val allReady = modelsState.english is OcrModelStatus.Ready &&
+        modelsState.hindi is OcrModelStatus.Ready &&
+        bengaliStatus is OcrModelStatus.Ready
+    val isDownloading = modelsState.english is OcrModelStatus.Downloading ||
+        modelsState.hindi is OcrModelStatus.Downloading ||
+        bengaliStatus is OcrModelStatus.Downloading
+    val hasError = modelsState.english is OcrModelStatus.Error ||
+        modelsState.hindi is OcrModelStatus.Error ||
+        bengaliStatus is OcrModelStatus.Error
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = RoundedCornerShape(12.dp),
@@ -396,35 +421,84 @@ private fun OcrStatusCard(
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.Translate,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.secondary,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = "Offline OCR Engines",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Translate,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "OCR Engines (On-Demand)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                if (allReady) {
+                    Text(
+                        text = "Ready offline",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
+                } else if (isDownloading) {
+                    val pct = modelsState.combinedProgress?.let { (it * 100).toInt() }
+                    Text(
+                        text = if (pct != null) "Downloading $pct%" else "Downloading…",
+                        style = MaterialTheme.typography.labelSmall.tabular(),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
             Spacer(modifier = Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                EngineStatusChip(label = "English · ML Kit", ready = true, modifier = Modifier.weight(1f))
-                EngineStatusChip(label = "हिन्दी · ML Kit", ready = true, modifier = Modifier.weight(1f))
+                EngineStatusChip(
+                    label = "English · ML Kit",
+                    status = modelsState.english,
+                    modifier = Modifier.weight(1f),
+                )
+                EngineStatusChip(
+                    label = "हिन्दी · ML Kit",
+                    status = modelsState.hindi,
+                    modifier = Modifier.weight(1f),
+                )
                 EngineStatusChip(
                     label = "বাংলা · Tess",
-                    ready = isBengaliModelInstalled,
+                    status = bengaliStatus,
                     modifier = Modifier.weight(1f),
                 )
             }
-            if (!isBengaliModelInstalled) {
+            if (isDownloading) {
+                Spacer(modifier = Modifier.height(8.dp))
+                val progress = modelsState.combinedProgress
+                if (progress != null) {
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Fetching official OCR models once to keep app size small. Works offline afterward.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else if (hasError || bengaliStatus is OcrModelStatus.NotInstalled) {
+                val errorText = listOf(modelsState.english, modelsState.hindi, bengaliStatus)
+                    .filterIsInstance<OcrModelStatus.Error>()
+                    .firstOrNull()?.message
+                    ?: "Models download automatically when online."
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -432,16 +506,28 @@ private fun OcrStatusCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = "Add ben.traineddata to enable offline Bengali OCR.",
+                        text = errorText,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    TextButton(
-                        onClick = onImportBengaliData,
-                        modifier = Modifier.testTag("import_ben_traineddata_button"),
-                    ) {
-                        Text("Import")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (bengaliStatus !is OcrModelStatus.Ready) {
+                            TextButton(
+                                onClick = onImportBengaliData,
+                                modifier = Modifier.testTag("import_ben_traineddata_button"),
+                            ) {
+                                Text("Import")
+                            }
+                        }
+                        TextButton(
+                            onClick = onRetryDownloads,
+                            modifier = Modifier.testTag("retry_ocr_downloads_button"),
+                        ) {
+                            Text("Retry")
+                        }
                     }
                 }
             }
@@ -452,18 +538,22 @@ private fun OcrStatusCard(
 @Composable
 private fun EngineStatusChip(
     label: String,
-    ready: Boolean,
+    status: OcrModelStatus,
     modifier: Modifier = Modifier,
 ) {
-    val bg = if (ready) {
-        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
-    } else {
-        MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f)
+    val bg = when (status) {
+        is OcrModelStatus.Ready -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+        is OcrModelStatus.Downloading, is OcrModelStatus.Checking ->
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        is OcrModelStatus.NotInstalled, is OcrModelStatus.Error ->
+            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f)
     }
-    val fg = if (ready) {
-        MaterialTheme.colorScheme.onSecondaryContainer
-    } else {
-        MaterialTheme.colorScheme.onTertiaryContainer
+    val fg = when (status) {
+        is OcrModelStatus.Ready -> MaterialTheme.colorScheme.onSecondaryContainer
+        is OcrModelStatus.Downloading, is OcrModelStatus.Checking ->
+            MaterialTheme.colorScheme.onPrimaryContainer
+        is OcrModelStatus.NotInstalled, is OcrModelStatus.Error ->
+            MaterialTheme.colorScheme.onTertiaryContainer
     }
     Surface(
         color = bg,
@@ -471,16 +561,43 @@ private fun EngineStatusChip(
         modifier = modifier,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
         ) {
-            Icon(
-                imageVector = if (ready) Icons.Outlined.CheckCircle else Icons.Outlined.Info,
-                contentDescription = null,
-                tint = fg,
-                modifier = Modifier.size(13.dp),
-            )
+            when (status) {
+                is OcrModelStatus.Downloading, is OcrModelStatus.Checking -> {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 1.6.dp,
+                        color = fg,
+                    )
+                }
+                is OcrModelStatus.Ready -> {
+                    Icon(
+                        imageVector = Icons.Outlined.CheckCircle,
+                        contentDescription = null,
+                        tint = fg,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+                is OcrModelStatus.NotInstalled -> {
+                    Icon(
+                        imageVector = Icons.Outlined.CloudDownload,
+                        contentDescription = null,
+                        tint = fg,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+                is OcrModelStatus.Error -> {
+                    Icon(
+                        imageVector = Icons.Outlined.ErrorOutline,
+                        contentDescription = null,
+                        tint = fg,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+            }
             Spacer(modifier = Modifier.width(4.dp))
             Text(
                 text = label,

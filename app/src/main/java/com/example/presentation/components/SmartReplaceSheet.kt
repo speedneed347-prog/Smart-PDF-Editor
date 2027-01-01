@@ -75,6 +75,8 @@ import com.example.core.ui.theme.DocumentColorSwatches
 import com.example.core.ui.theme.fontFamilyForText
 import com.example.core.ui.theme.tabular
 import com.example.core.util.FontRegistry
+import com.example.domain.engine.TypographyEngine
+import com.example.domain.engine.WidthFitStatus
 import com.example.domain.model.ElementSource
 import com.example.domain.model.TextAlignment
 import com.example.domain.model.TextElement
@@ -94,6 +96,8 @@ fun SmartReplaceSheet(
     onDismiss: () -> Unit,
     onApply: (TextElement) -> Unit,
     onDelete: (TextElement) -> Unit,
+    availableWidthPt: Float = element.bounds.width,
+    sameLineNeighbors: List<TextElement> = emptyList(),
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val haptics = LocalHapticFeedback.current
@@ -109,10 +113,91 @@ fun SmartReplaceSheet(
     var textColorArgb by remember(element.id) { mutableIntStateOf(element.textColorArgb) }
     var bgColorArgb by remember(element.id) { mutableIntStateOf(element.backgroundColorArgb) }
     var rotationDeg by remember(element.id) { mutableFloatStateOf(element.rotationDeg) }
+    var letterSpacingPt by remember(element.id) { mutableFloatStateOf(element.letterSpacingPt) }
+    var horizontalScalePct by remember(element.id) { mutableFloatStateOf(element.horizontalScalePct.coerceIn(75f, 120f)) }
     var showEmptyError by remember { mutableStateOf(false) }
 
     val context = androidx.compose.ui.platform.LocalContext.current
     val previewFontFamily = fontFamilyForText(draftText, fontId)
+
+    // Real TextPaint measurement for adaptive width & overflow detection
+    val widthFit = remember(
+        draftText,
+        fontId,
+        fontSizePt,
+        fontWeightValue,
+        isBold,
+        isItalic,
+        element.originalLetterSpacingPt,
+        element.embeddedFontPath,
+        availableWidthPt,
+    ) {
+        val measurePaint = android.text.TextPaint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = fontSizePt.coerceIn(4f, 144f)
+            typeface = FontRegistry.getAndroidTypeface(
+                context = context,
+                fontId = fontId,
+                text = draftText.ifEmpty { " " },
+                bold = isBold || fontWeightValue >= 600,
+                italic = isItalic,
+                embeddedFontPath = element.embeddedFontPath,
+            )
+            isFakeBoldText = fontWeightValue >= 600
+        }
+        TypographyEngine.computeAdaptiveFit(
+            text = draftText,
+            targetWidthPt = availableWidthPt,
+            fontSizePt = fontSizePt,
+            baseLetterSpacingPt = element.originalLetterSpacingPt,
+            measureWidthPt = { spacingPt, scalePct ->
+                measurePaint.letterSpacing = (spacingPt / fontSizePt.coerceAtLeast(1f)).coerceIn(-0.15f, 0.5f)
+                measurePaint.textScaleX = (scalePct / 100f).coerceIn(0.75f, 1.25f)
+                draftText.split('\n').maxOfOrNull { measurePaint.measureText(it) } ?: 0f
+            },
+        )
+    }
+
+    val currentMeasuredWidthPt = remember(draftText, fontId, fontSizePt, letterSpacingPt, horizontalScalePct, isBold, isItalic) {
+        val p = android.text.TextPaint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = fontSizePt.coerceIn(4f, 144f)
+            typeface = FontRegistry.getAndroidTypeface(
+                context = context,
+                fontId = fontId,
+                text = draftText.ifEmpty { " " },
+                bold = isBold || fontWeightValue >= 600,
+                italic = isItalic,
+                embeddedFontPath = element.embeddedFontPath,
+            )
+            letterSpacing = (letterSpacingPt / fontSizePt.coerceAtLeast(1f)).coerceIn(-0.15f, 0.5f)
+            textScaleX = (horizontalScalePct / 100f).coerceIn(0.75f, 1.25f)
+        }
+        draftText.split('\n').maxOfOrNull { p.measureText(it) } ?: 0f
+    }
+
+    val qualityReport = remember(
+        element,
+        draftText,
+        fontSizePt,
+        fontWeightValue,
+        letterSpacingPt,
+        horizontalScalePct,
+        alignment,
+        currentMeasuredWidthPt,
+        sameLineNeighbors,
+    ) {
+        TypographyEngine.computeQualityReport(
+            edited = element.copy(
+                text = draftText,
+                fontSizePt = fontSizePt,
+                fontWeightValue = fontWeightValue,
+                letterSpacingPt = letterSpacingPt,
+                horizontalScalePct = horizontalScalePct,
+                alignment = alignment,
+            ),
+            measuredWidthPt = currentMeasuredWidthPt,
+            sameLineNeighbors = sameLineNeighbors,
+        )
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -261,6 +346,110 @@ fun SmartReplaceSheet(
                 )
                 val isBalanced = matchPercent >= 98
 
+                if (element.hasEmbeddedFont || element.fontMatchReason.isNotBlank() || element.isCurrencyOrNumeric) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        ) {
+                            Text(
+                                text = if (element.hasEmbeddedFont) {
+                                    "Font: ${element.originalFontName.substringAfter('+')} · Embedded"
+                                } else {
+                                    "Match: ${FontRegistry.displayNameForId(fontId)} (${element.fontMatchReason.ifBlank { "Metric" }})"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                        if (element.isCurrencyOrNumeric || TypographyEngine.isCurrencyOrNumeric(draftText)) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                                shape = RoundedCornerShape(6.dp),
+                            ) {
+                                Text(
+                                    text = if (alignment == TextAlignment.RIGHT) {
+                                        "Tabular ₹ / Numeric · Right-aligned"
+                                    } else {
+                                        "Financial / Numeric"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // Adaptive width overflow warning (never silently distort text!)
+                if (widthFit.status != WidthFitStatus.EXACT_FIT && element.source != ElementSource.USER_ADDED) {
+                    val isSevere = widthFit.status == WidthFitStatus.OVERFLOW || qualityReport.hasOverlapRisk
+                    Surface(
+                        color = if (isSevere) {
+                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
+                        } else {
+                            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f)
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isSevere) MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                            else MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f),
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("width_overflow_banner"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = when (widthFit.status) {
+                                    WidthFitStatus.OVERFLOW ->
+                                        String.format(
+                                            "Text overflows by %.1f pt. Adjust size or fit.",
+                                            widthFit.overflowPt,
+                                        )
+                                    WidthFitStatus.SCALED_HORIZONTALLY ->
+                                        String.format(
+                                            "Slightly wide — fits at %.0f%% width & tighter tracking.",
+                                            widthFit.horizontalScalePct,
+                                        )
+                                    else ->
+                                        "Slightly wide — fits by tightening letter spacing slightly."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isSevere) MaterialTheme.colorScheme.onErrorContainer
+                                else MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    letterSpacingPt = widthFit.letterSpacingPt
+                                    horizontalScalePct = widthFit.horizontalScalePct
+                                },
+                                modifier = Modifier.testTag("auto_fit_width_button"),
+                            ) {
+                                Text("Auto-Fit")
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
                 StyleComparisonCard(
                     origSizePt = element.detectedFontSizePt,
                     origWeight = element.detectedFontWeight,
@@ -274,6 +463,10 @@ fun SmartReplaceSheet(
                     editBgArgb = bgColorArgb,
                     matchPercent = matchPercent,
                     isBalanced = isBalanced,
+                    baselineDeltaPt = qualityReport.baselineDeltaPt,
+                    scaleXPct = horizontalScalePct,
+                    trackingPt = letterSpacingPt,
+                    hasOverlapRisk = qualityReport.hasOverlapRisk,
                     onBalanceClick = {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         fontSizePt = element.detectedFontSizePt.coerceIn(7f, 48f)
@@ -282,6 +475,8 @@ fun SmartReplaceSheet(
                         isItalic = element.detectedIsItalic
                         textColorArgb = element.detectedTextColorArgb
                         bgColorArgb = element.detectedBgColorArgb
+                        letterSpacingPt = element.originalLetterSpacingPt
+                        horizontalScalePct = 100f
                     },
                 )
                 Spacer(modifier = Modifier.height(10.dp))
@@ -331,7 +526,10 @@ fun SmartReplaceSheet(
                             text = displayText,
                             bold = isBold || fontWeightValue >= 600,
                             italic = isItalic,
+                            embeddedFontPath = element.embeddedFontPath,
                         )
+                        letterSpacing = (letterSpacingPt / fontSizePt.coerceAtLeast(1f)).coerceIn(-0.15f, 0.5f)
+                        textScaleX = (horizontalScalePct / 100f).coerceIn(0.75f, 1.25f)
                         isFakeBoldText = fontWeightValue >= 600
                         if (strokeBoost > 0f) {
                             style = android.graphics.Paint.Style.FILL_AND_STROKE
@@ -436,6 +634,56 @@ fun SmartReplaceSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("font_weight_slider"),
+            )
+
+            // Controlled Tracking (character spacing) & Horizontal Scale X controls
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Letter Spacing",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = String.format("%+.2f pt", letterSpacingPt),
+                    style = MaterialTheme.typography.labelMedium.tabular(),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Slider(
+                value = letterSpacingPt,
+                onValueChange = { letterSpacingPt = it },
+                valueRange = -1.2f..2.5f,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("letter_spacing_slider"),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Horizontal Scale",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = String.format("%.0f%%", horizontalScalePct),
+                    style = MaterialTheme.typography.labelMedium.tabular(),
+                    color = if (horizontalScalePct < 85f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                )
+            }
+            Slider(
+                value = horizontalScalePct,
+                onValueChange = { horizontalScalePct = it },
+                valueRange = 80f..115f,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("horizontal_scale_slider"),
             )
 
             // Font family selector strip
@@ -670,6 +918,8 @@ fun SmartReplaceSheet(
                             textColorArgb = textColorArgb,
                             backgroundColorArgb = bgColorArgb,
                             rotationDeg = rotationDeg,
+                            letterSpacingPt = letterSpacingPt,
+                            horizontalScalePct = horizontalScalePct,
                             isModified = true,
                             isDeleted = false,
                         )
@@ -698,6 +948,8 @@ fun SmartReplaceSheet(
                         isUnderline = element.isUnderline
                         textColorArgb = element.detectedTextColorArgb
                         bgColorArgb = element.detectedBgColorArgb
+                        letterSpacingPt = element.originalLetterSpacingPt
+                        horizontalScalePct = 100f
                     },
                     modifier = Modifier.align(Alignment.CenterHorizontally),
                 ) {
@@ -722,6 +974,10 @@ private fun StyleComparisonCard(
     editBgArgb: Int,
     matchPercent: Int,
     isBalanced: Boolean,
+    baselineDeltaPt: Float,
+    scaleXPct: Float,
+    trackingPt: Float,
+    hasOverlapRisk: Boolean,
     onBalanceClick: () -> Unit,
 ) {
     val sizeMatches = kotlin.math.abs(origSizePt - editSizePt) <= 0.25f
@@ -870,6 +1126,27 @@ private fun StyleComparisonCard(
                 }
             }
 
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = String.format(
+                        "Baseline Δ %+.1f pt · Scale %.0f%% · Track %+.2f",
+                        baselineDeltaPt,
+                        scaleXPct,
+                        trackingPt,
+                    ),
+                    style = MaterialTheme.typography.labelSmall.tabular(),
+                    color = if (hasOverlapRisk) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
             Spacer(modifier = Modifier.height(10.dp))
 
             // One-tap Balance / Match button

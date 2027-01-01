@@ -130,6 +130,8 @@ class PdfContentEngine(private val context: Context) {
                 val heightPt = mediaBox.height.coerceAtLeast(1f)
 
                 val extractor = StructuredTextExtractor(
+                    context = context,
+                    docCacheKey = workingFile.nameWithoutExtension.take(18),
                     pageIndex = index,
                     pageHeightPt = heightPt,
                     pageWidthPt = widthPt,
@@ -139,9 +141,19 @@ class PdfContentEngine(private val context: Context) {
                 extractor.sortByPosition = true
                 runCatching { extractor.getText(pdDoc) }
 
-                val words = extractor.extractedWords
-                val lines = extractor.extractedLines
-                val nonWhitespaceChars = words.sumOf { w -> w.text.count { !it.isWhitespace() } }
+                // Apply page-level line height inference & right-aligned financial/numeric column detection
+                val rawLines = extractor.extractedLines
+                val enrichedLines = rawLines.map { line ->
+                    val lineHeight = TypographyEngine.inferLineHeightMultiplier(line, rawLines)
+                    line.copy(lineHeightMultiplier = lineHeight)
+                }.let { TypographyEngine.applyTabularColumnAlignments(it, widthPt) }
+
+                val enrichedWords = TypographyEngine.applyTabularColumnAlignments(
+                    extractor.extractedWords,
+                    widthPt,
+                )
+
+                val nonWhitespaceChars = enrichedWords.sumOf { w -> w.text.count { !it.isWhitespace() } }
                 val classification = if (nonWhitespaceChars >= 3) {
                     PageClassification.NATIVE_TEXT
                 } else {
@@ -155,8 +167,8 @@ class PdfContentEngine(private val context: Context) {
                         heightPt = heightPt,
                         classification = classification,
                         nativeCharCount = nonWhitespaceChars,
-                        wordElements = words,
-                        lineElements = lines,
+                        wordElements = enrichedWords,
+                        lineElements = enrichedLines,
                     )
                 )
             }
@@ -353,6 +365,21 @@ class PdfContentEngine(private val context: Context) {
                         )
                     }
 
+                    val editedLines = pageModel.lineElements.filter { it.isModified || it.isDeleted }
+                    val editedLineIds = editedLines.map { it.id }.toSet()
+                    val editedWords = pageModel.wordElements.filter {
+                        (it.isModified || it.isDeleted) && it.lineGroupId !in editedLineIds
+                    }
+                    val allEdited = editedLines + editedWords
+
+                    // Native PDF Text Mode: strip edited/deleted text directly from Tj/TJ operators
+                    // so surrounding words stay locked in place with zero ghost text or white boxes.
+                    val strippedNativeIds = NativeContentStreamEditor.stripReplacedTextFromStream(
+                        doc = doc,
+                        page = pdPage,
+                        targets = allEdited,
+                    )
+
                     PDPageContentStream(
                         doc,
                         pdPage,
@@ -366,14 +393,10 @@ class PdfContentEngine(private val context: Context) {
                         }
 
                         // 2. Modified/deleted native & OCR text elements (lines first, then words)
-                        val editedLines = pageModel.lineElements.filter { it.isModified || it.isDeleted }
-                        val editedLineIds = editedLines.map { it.id }.toSet()
-                        val editedWords = pageModel.wordElements.filter {
-                            (it.isModified || it.isDeleted) && it.lineGroupId !in editedLineIds
-                        }
-
-                        for (elem in editedLines + editedWords) {
-                            drawCoverPatch(cs, elem.originalBounds, pageHeight, elem.backgroundColorArgb)
+                        for (elem in allEdited) {
+                            if (elem.id !in strippedNativeIds) {
+                                drawCoverPatch(cs, elem.originalBounds, pageHeight, elem.backgroundColorArgb)
+                            }
                             if (!elem.isDeleted && elem.text.isNotEmpty()) {
                                 drawTextElement(doc, cs, elem, pageHeight, warnings)
                             }
@@ -482,13 +505,14 @@ class PdfContentEngine(private val context: Context) {
         pageHeight: Float,
         warnings: MutableSet<ExportWarning>,
     ) {
-        if (!FontRegistry.isExactFontAvailable(elem.originalFontName) &&
+        if (!elem.hasEmbeddedFont &&
+            !FontRegistry.isExactFontAvailable(elem.originalFontName) &&
             elem.source == ElementSource.PDF_NATIVE
         ) {
             warnings.add(
                 ExportWarning(
                     title = "Original font substituted (${elem.originalFontName})",
-                    detail = "Exact embedded font wasn't installed locally; rendered with ${FontRegistry.displayNameForId(elem.fontFamilyId)}.",
+                    detail = "Exact embedded font wasn't available for all glyphs; matched with ${FontRegistry.displayNameForId(elem.fontFamilyId)} (${elem.fontMatchReason.ifBlank { "metric match" }}).",
                 )
             )
         }
@@ -499,8 +523,7 @@ class PdfContentEngine(private val context: Context) {
 
         if (containsComplexIndic) {
             // Render HarfBuzz-shaped Bengali/Devanagari glyphs via Android StaticLayout at 3x resolution
-            // so conjuncts (যুক্তাক্ষর / संयुक्ताक्षर) render accurately in every PDF reader while keeping
-            // the surrounding PDF page completely vector and non-rasterized.
+            // anchored to exact original baseline so conjuncts render accurately across all PDF readers.
             drawShapedTextPatch(doc, cs, elem, pageHeight)
             warnings.add(
                 ExportWarning(
@@ -518,13 +541,18 @@ class PdfContentEngine(private val context: Context) {
             text = elem.text,
             bold = elem.isBold,
             italic = elem.isItalic,
+            embeddedFontPath = elem.embeddedFontPath,
         )
 
         val safeTextLines = elem.text.split('\n').map { line ->
             if (isUnicodeEmbedded) line else line.filter { it.code in 32..126 || it == '\t' }.replace('\t', ' ')
         }
         val fontSize = elem.fontSizePt.coerceIn(4f, 144f)
-        val leading = fontSize * 1.18f
+        val leading = fontSize * elem.lineHeightMultiplier.coerceIn(1.0f, 2.4f)
+        val scaleXPct = elem.horizontalScalePct.coerceIn(70f, 130f)
+        val scaleFactor = scaleXPct / 100f
+        val charSpacingPt = elem.letterSpacingPt.coerceIn(-fontSize * 0.15f, fontSize * 0.5f)
+        val wordSpacingPt = elem.wordSpacingPt.coerceIn(-fontSize * 0.25f, fontSize * 0.8f)
 
         cs.saveGraphicsState()
         if (abs(elem.rotationDeg) > 0.1f) {
@@ -549,21 +577,38 @@ class PdfContentEngine(private val context: Context) {
             cs.setRenderingMode(com.tom_roush.pdfbox.pdmodel.graphics.state.RenderingMode.FILL)
         }
 
+        // Exact PDF baseline Y coordinate preserved from original TextPosition.yDirAdj (or optical OCR baseline)
+        val firstLineBaselinePdfY = (pageHeight - elem.baselineYPt).coerceIn(2f, pageHeight - 2f)
+
         safeTextLines.forEachIndexed { lineIdx, line ->
-            val textWidth = runCatching {
+            val baseWidth = runCatching {
                 pdfFont.getStringWidth(line) / 1000f * fontSize
             }.getOrDefault(elem.bounds.width)
-            val startX = when (elem.alignment) {
-                TextAlignment.LEFT -> elem.bounds.left
-                TextAlignment.CENTER -> elem.bounds.left + (elem.bounds.width - textWidth) / 2f
-                TextAlignment.RIGHT -> elem.bounds.right - textWidth
-            }
-            val baselineY = (pageHeight - elem.bounds.top) - fontSize * 0.85f - (lineIdx * leading)
+            val charGaps = (line.length - 1).coerceAtLeast(0)
+            val spaceCount = line.count { it == ' ' }
+            val textWidth = ((baseWidth + charGaps * charSpacingPt + spaceCount * wordSpacingPt) * scaleFactor)
+                .coerceAtLeast(0f)
+
+            val startX = TypographyEngine.computeAnchoredLeftX(elem, textWidth)
+            val baselineY = firstLineBaselinePdfY - (lineIdx * leading)
 
             cs.beginText()
             cs.setFont(pdfFont, fontSize)
+            if (abs(charSpacingPt) > 0.005f) {
+                runCatching { cs.setCharacterSpacing(charSpacingPt) }
+            }
+            if (abs(wordSpacingPt) > 0.005f) {
+                runCatching { cs.setWordSpacing(wordSpacingPt) }
+            }
+            if (abs(scaleXPct - 100f) > 0.2f) {
+                runCatching { cs.setHorizontalScaling(scaleXPct) }
+            }
             cs.newLineAtOffset(startX, baselineY)
             runCatching { cs.showText(line) }
+            // Reset text state cleanly after emitting line
+            if (abs(charSpacingPt) > 0.005f) runCatching { cs.setCharacterSpacing(0f) }
+            if (abs(wordSpacingPt) > 0.005f) runCatching { cs.setWordSpacing(0f) }
+            if (abs(scaleXPct - 100f) > 0.2f) runCatching { cs.setHorizontalScaling(100f) }
             cs.endText()
 
             if (elem.isUnderline && line.isNotBlank()) {
@@ -599,12 +644,15 @@ class PdfContentEngine(private val context: Context) {
             )
             textSize = textSizePx
             typeface = FontRegistry.getAndroidTypeface(
-                context,
-                elem.fontFamilyId,
-                elem.text,
-                elem.isBold || elem.fontWeightValue >= 600,
-                elem.isItalic,
+                context = context,
+                fontId = elem.fontFamilyId,
+                text = elem.text,
+                bold = elem.isBold || elem.fontWeightValue >= 600,
+                italic = elem.isItalic,
+                embeddedFontPath = elem.embeddedFontPath,
             )
+            letterSpacing = (elem.letterSpacingPt / elem.fontSizePt.coerceAtLeast(1f)).coerceIn(-0.15f, 0.5f)
+            textScaleX = (elem.horizontalScalePct / 100f).coerceIn(0.75f, 1.25f)
             isFakeBoldText = elem.fontWeightValue >= 600
             if (strokeBoost > 0f) {
                 style = Paint.Style.FILL_AND_STROKE
@@ -643,8 +691,15 @@ class PdfContentEngine(private val context: Context) {
         val xImg = LosslessFactory.createFromImage(doc, bmp)
         val drawW = bmpW / scale
         val drawH = bmpH / scale
-        val drawX = elem.bounds.left
-        val drawY = pageHeight - elem.bounds.top - drawH
+        // Anchor exact glyph baseline vertically to original elem.baselineYPt!
+        val layoutBaselinePt = layout.getLineBaseline(0).toFloat() / scale
+        val drawTopPt = elem.baselineYPt - layoutBaselinePt
+        val drawX = when (elem.alignment) {
+            TextAlignment.RIGHT -> elem.bounds.right - drawW
+            TextAlignment.CENTER -> elem.bounds.centerX - drawW / 2f
+            TextAlignment.LEFT -> elem.bounds.left
+        }
+        val drawY = pageHeight - drawTopPt - drawH
 
         cs.saveGraphicsState()
         if (abs(elem.rotationDeg) > 0.1f) {
@@ -708,10 +763,13 @@ class PdfContentEngine(private val context: Context) {
     }
 
     /**
-     * Extracts real PDFBox TextPosition glyphs and clusters them into selectable
-     * word and line bounding boxes in top-left PDF point coordinates.
+     * Extracts real PDFBox TextPosition glyphs, actual graphics-state RGB ink color,
+     * exact baseline Y, text matrix / rotation, inter-character & word spacing,
+     * and embedded TrueType fonts into word/line models in top-left PDF point coordinates.
      */
     private class StructuredTextExtractor(
+        private val context: Context,
+        private val docCacheKey: String,
         private val pageIndex: Int,
         private val pageHeightPt: Float,
         private val pageWidthPt: Float,
@@ -719,6 +777,92 @@ class PdfContentEngine(private val context: Context) {
 
         val extractedWords = mutableListOf<TextElement>()
         val extractedLines = mutableListOf<TextElement>()
+        private val extractedFontCache = HashMap<String, String?>()
+        private val positionColorMap = java.util.IdentityHashMap<TextPosition, Int>()
+
+        override fun processTextPosition(text: TextPosition) {
+            runCatching {
+                val rgb = graphicsState.nonStrokingColor.toRGB()
+                positionColorMap[text] = Color.rgb(
+                    (rgb shr 16) and 0xFF,
+                    (rgb shr 8) and 0xFF,
+                    rgb and 0xFF,
+                )
+            }
+            super.processTextPosition(text)
+        }
+
+        private fun resolveEmbeddedFontPath(font: com.tom_roush.pdfbox.pdmodel.font.PDFont?): String? {
+            if (font == null) return null
+            val key = font.name ?: return null
+            if (extractedFontCache.containsKey(key)) return extractedFontCache[key]
+            val extracted = TypographyEngine.extractEmbeddedTrueTypeFont(context, font, docCacheKey)
+            val path = extracted?.absolutePath
+            extractedFontCache[key] = path
+            return path
+        }
+
+        private fun medianBaseline(positions: List<TextPosition>): Float {
+            val ys = positions.map { it.yDirAdj }.sorted()
+            return if (ys.isEmpty()) 0f else ys[ys.size / 2]
+        }
+
+        private fun extractRotationDeg(pos: TextPosition): Float {
+            val m = pos.textMatrix ?: return 0f
+            val deg = Math.toDegrees(kotlin.math.atan2(m.shearY.toDouble(), m.scaleX.toDouble())).toFloat()
+            return if (abs(deg) < 0.2f) 0f else deg
+        }
+
+        private fun extractMatrixValues(pos: TextPosition): List<Float>? {
+            val m = pos.textMatrix ?: return null
+            return listOf(m.scaleX, m.shearY, m.shearX, m.scaleY, m.translateX, m.translateY)
+        }
+
+        private fun measureLetterSpacingPt(positions: List<TextPosition>, fontSize: Float): Float {
+            if (positions.size < 2) return 0f
+            val deltas = ArrayList<Float>(positions.size)
+            for (i in 1 until positions.size) {
+                val prev = positions[i - 1]
+                val curr = positions[i]
+                if (prev.unicode.any { it.isWhitespace() } || curr.unicode.any { it.isWhitespace() }) continue
+                val observedGap = curr.xDirAdj - (prev.xDirAdj + prev.widthDirAdj)
+                // Only treat small consistent kerning/tracking offsets as character spacing
+                if (observedGap in (-fontSize * 0.12f)..(fontSize * 0.30f)) {
+                    deltas.add(observedGap)
+                }
+            }
+            if (deltas.isEmpty()) return 0f
+            deltas.sort()
+            val median = deltas[deltas.size / 2]
+            return if (abs(median) < 0.04f) 0f else median
+        }
+
+        private fun measureWordSpacingPt(positions: List<TextPosition>, fontSize: Float): Float {
+            if (positions.size < 3) return 0f
+            val extraGaps = ArrayList<Float>()
+            var lastNonSpace: TextPosition? = null
+            var sawSpace = false
+            for (p in positions) {
+                if (p.unicode.all { it.isWhitespace() }) {
+                    sawSpace = true
+                } else {
+                    if (sawSpace && lastNonSpace != null) {
+                        val obsGap = p.xDirAdj - (lastNonSpace.xDirAdj + lastNonSpace.widthDirAdj)
+                        val nominal = p.widthOfSpace.takeIf { it > 0f } ?: (fontSize * 0.28f)
+                        val extra = obsGap - nominal
+                        if (extra in (-fontSize * 0.2f)..(fontSize * 0.6f)) {
+                            extraGaps.add(extra)
+                        }
+                    }
+                    sawSpace = false
+                    lastNonSpace = p
+                }
+            }
+            if (extraGaps.isEmpty()) return 0f
+            extraGaps.sort()
+            val median = extraGaps[extraGaps.size / 2]
+            return if (abs(median) < 0.08f) 0f else median
+        }
 
         override fun writeString(text: String?, textPositions: MutableList<TextPosition>?) {
             if (text.isNullOrBlank() || textPositions.isNullOrEmpty()) return
@@ -731,34 +875,21 @@ class PdfContentEngine(private val context: Context) {
 
             val lineBounds = buildBounds(validPositions)
             val firstPos = validPositions.first()
-            val fontName = firstPos.font?.name ?: "Helvetica"
+            val font = firstPos.font
+            val fontName = font?.name ?: "Helvetica"
             val fontSize = max(
                 firstPos.fontSizeInPt.takeIf { it in 4f..144f } ?: 0f,
                 firstPos.yScale.takeIf { it in 4f..144f } ?: 0f,
             ).takeIf { it in 4f..144f } ?: lineBounds.height.coerceIn(7f, 72f)
-            val isBold = fontName.contains("Bold", ignoreCase = true) ||
-                fontName.contains("Black", ignoreCase = true) ||
-                fontName.contains("Heavy", ignoreCase = true) ||
-                fontName.contains("SemiBold", ignoreCase = true) ||
-                fontName.contains("Demi", ignoreCase = true)
-            val baseWeight = when {
-                fontName.contains("Black", ignoreCase = true) -> 900
-                fontName.contains("ExtraBold", ignoreCase = true) || fontName.contains("Heavy", ignoreCase = true) -> 800
-                fontName.contains("Bold", ignoreCase = true) -> 700
-                fontName.contains("SemiBold", ignoreCase = true) || fontName.contains("Demi", ignoreCase = true) -> 600
-                fontName.contains("Medium", ignoreCase = true) -> 500
-                else -> 400
-            }
-            val isItalic = fontName.contains("Italic", ignoreCase = true) ||
-                fontName.contains("Oblique", ignoreCase = true)
-            val fontFamilyId = FontRegistry.detectScriptFontId(
-                lineText,
-                when {
-                    fontName.contains("Times", true) || fontName.contains("Serif", true) -> "serif"
-                    fontName.contains("Courier", true) || fontName.contains("Mono", true) -> "monospace"
-                    else -> "noto_sans"
-                },
-            )
+
+            val match = TypographyEngine.matchFontFromPdfFont(lineText, font, fontName)
+            val embeddedPath = resolveEmbeddedFontPath(font)
+            val baselineY = medianBaseline(validPositions).coerceIn(0f, pageHeightPt)
+            val rotationDeg = extractRotationDeg(firstPos)
+            val matrixVals = extractMatrixValues(firstPos)
+            val lineCharSpacing = measureLetterSpacingPt(validPositions, fontSize)
+            val lineWordSpacing = measureWordSpacingPt(validPositions, fontSize)
+            val lineColorArgb = positionColorMap[firstPos] ?: 0xFF0F172A.toInt()
 
             extractedLines.add(
                 TextElement(
@@ -768,14 +899,34 @@ class PdfContentEngine(private val context: Context) {
                     text = lineText,
                     originalBounds = lineBounds,
                     bounds = lineBounds,
-                    fontFamilyId = fontFamilyId,
+                    fontFamilyId = match.fontFamilyId,
                     originalFontName = fontName,
                     fontSizePt = fontSize,
-                    isBold = isBold,
-                    isItalic = isItalic,
-                    fontWeightValue = baseWeight,
+                    isBold = match.isBold,
+                    isItalic = match.isItalic,
+                    fontWeightValue = match.weightValue,
+                    textColorArgb = lineColorArgb,
+                    rotationDeg = rotationDeg,
                     source = ElementSource.PDF_NATIVE,
                     lineGroupId = lineId,
+                    detectedFontSizePt = fontSize,
+                    detectedFontWeight = match.weightValue,
+                    detectedTextColorArgb = lineColorArgb,
+                    detectedIsBold = match.isBold,
+                    detectedIsItalic = match.isItalic,
+                    baselineYPt = baselineY,
+                    originalBaselineYPt = baselineY,
+                    letterSpacingPt = lineCharSpacing,
+                    originalLetterSpacingPt = lineCharSpacing,
+                    wordSpacingPt = lineWordSpacing,
+                    originalWordSpacingPt = lineWordSpacing,
+                    textMatrixValues = matrixVals,
+                    embeddedFontPath = embeddedPath,
+                    fontMatchReason = match.reason,
+                    fontIsFixedPitch = match.isFixedPitch,
+                    fontIsSerif = match.isSerif,
+                    isCurrencyOrNumeric = TypographyEngine.isCurrencyOrNumeric(lineText),
+                    originalTextAdvancePt = lineBounds.width,
                 )
             )
 
@@ -787,11 +938,20 @@ class PdfContentEngine(private val context: Context) {
                 if (wText.isNotEmpty()) {
                     val wBounds = buildBounds(wordBuffer)
                     val wFirst = wordBuffer.first()
-                    val wFont = wFirst.font?.name ?: fontName
+                    val wFontObj = wFirst.font ?: font
+                    val wFont = wFontObj?.name ?: fontName
                     val wSize = max(
                         wFirst.fontSizeInPt.takeIf { it in 4f..144f } ?: 0f,
                         wFirst.yScale.takeIf { it in 4f..144f } ?: 0f,
                     ).takeIf { it in 4f..144f } ?: fontSize
+                    val wMatch = TypographyEngine.matchFontFromPdfFont(wText, wFontObj, wFont)
+                    val wEmbeddedPath = resolveEmbeddedFontPath(wFontObj)
+                    val wBaselineY = medianBaseline(wordBuffer).coerceIn(0f, pageHeightPt)
+                    val wRotation = extractRotationDeg(wFirst)
+                    val wMatrix = extractMatrixValues(wFirst)
+                    val wCharSpacing = measureLetterSpacingPt(wordBuffer, wSize)
+                    val wColorArgb = positionColorMap[wFirst] ?: lineColorArgb
+
                     extractedWords.add(
                         TextElement(
                             pageIndex = pageIndex,
@@ -799,14 +959,32 @@ class PdfContentEngine(private val context: Context) {
                             text = wText,
                             originalBounds = wBounds,
                             bounds = wBounds,
-                            fontFamilyId = FontRegistry.detectScriptFontId(wText, fontFamilyId),
+                            fontFamilyId = wMatch.fontFamilyId,
                             originalFontName = wFont,
                             fontSizePt = wSize,
-                            isBold = isBold,
-                            isItalic = isItalic,
-                            fontWeightValue = baseWeight,
+                            isBold = wMatch.isBold,
+                            isItalic = wMatch.isItalic,
+                            fontWeightValue = wMatch.weightValue,
+                            textColorArgb = wColorArgb,
+                            rotationDeg = wRotation,
                             source = ElementSource.PDF_NATIVE,
                             lineGroupId = lineId,
+                            detectedFontSizePt = wSize,
+                            detectedFontWeight = wMatch.weightValue,
+                            detectedTextColorArgb = wColorArgb,
+                            detectedIsBold = wMatch.isBold,
+                            detectedIsItalic = wMatch.isItalic,
+                            baselineYPt = wBaselineY,
+                            originalBaselineYPt = wBaselineY,
+                            letterSpacingPt = wCharSpacing,
+                            originalLetterSpacingPt = wCharSpacing,
+                            textMatrixValues = wMatrix,
+                            embeddedFontPath = wEmbeddedPath,
+                            fontMatchReason = wMatch.reason,
+                            fontIsFixedPitch = wMatch.isFixedPitch,
+                            fontIsSerif = wMatch.isSerif,
+                            isCurrencyOrNumeric = TypographyEngine.isCurrencyOrNumeric(wText),
+                            originalTextAdvancePt = wBounds.width,
                         )
                     )
                 }

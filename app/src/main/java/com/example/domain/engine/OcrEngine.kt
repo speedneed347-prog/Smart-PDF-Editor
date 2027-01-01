@@ -35,10 +35,11 @@ sealed interface OcrResult {
 }
 
 /**
- * Dual-Engine 100% Offline OCR pipeline:
- * - English / Latin: ML Kit Text Recognition (on-device bundled model)
- * - Hindi / Devanagari: ML Kit Devanagari Text Recognition (on-device bundled model)
- * - Bengali: Tesseract4Android with real ben.traineddata (never substitutes Latin OCR)
+ * Dual-Engine OCR pipeline (models download automatically from official sources
+ * on first launch and run 100% offline afterward):
+ * - English / Latin: Google Play Services ML Kit Text Recognition (unbundled)
+ * - Hindi / Devanagari: Google Play Services ML Kit Devanagari Recognition (unbundled)
+ * - Bengali: Tesseract4Android with official ben.traineddata (never substitutes Latin OCR)
  */
 class OcrEngine(private val context: Context) {
 
@@ -185,7 +186,9 @@ class OcrEngine(private val context: Context) {
                     }
                 }
             }
-            OcrResult.Success(language = language, words = words, lines = lines)
+            val enrichedLines = TypographyEngine.applyTabularColumnAlignments(lines, scaleX * bitmap.width)
+            val enrichedWords = TypographyEngine.applyTabularColumnAlignments(words, scaleX * bitmap.width)
+            OcrResult.Success(language = language, words = enrichedWords, lines = enrichedLines)
         } catch (e: Exception) {
             OcrResult.Failure(e.localizedMessage ?: "Offline OCR recognition failed.")
         } finally {
@@ -321,7 +324,9 @@ class OcrEngine(private val context: Context) {
                     }
                 } while (iterator.next(TessBaseAPI.PageIteratorLevel.RIL_WORD))
             }
-            OcrResult.Success(language = OcrLanguage.BENGALI, words = words, lines = lines)
+            val enrichedLines = TypographyEngine.applyTabularColumnAlignments(lines, scaleX * bitmap.width)
+            val enrichedWords = TypographyEngine.applyTabularColumnAlignments(words, scaleX * bitmap.width)
+            OcrResult.Success(language = OcrLanguage.BENGALI, words = enrichedWords, lines = enrichedLines)
         } catch (e: Exception) {
             OcrResult.Failure(e.localizedMessage ?: "Tesseract Bengali OCR failed.")
         } finally {

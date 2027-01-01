@@ -668,12 +668,15 @@ private fun DrawScope.drawShapedTextOverlay(
             )
             textSize = textSizePx
             typeface = FontRegistry.getAndroidTypeface(
-                context,
-                elem.fontFamilyId,
-                elem.text,
-                elem.isBold || elem.fontWeightValue >= 600,
-                elem.isItalic,
+                context = context,
+                fontId = elem.fontFamilyId,
+                text = elem.text,
+                bold = elem.isBold || elem.fontWeightValue >= 600,
+                italic = elem.isItalic,
+                embeddedFontPath = elem.embeddedFontPath,
             )
+            letterSpacing = (elem.letterSpacingPt / elem.fontSizePt.coerceAtLeast(1f)).coerceIn(-0.15f, 0.5f)
+            textScaleX = (elem.horizontalScalePct / 100f).coerceIn(0.75f, 1.25f)
             isFakeBoldText = elem.fontWeightValue >= 600
             if (strokeBoost > 0f) {
                 style = Paint.Style.FILL_AND_STROKE
@@ -685,7 +688,11 @@ private fun DrawScope.drawShapedTextOverlay(
             }
             isUnderlineText = elem.isUnderline
         }
-        val boxWidthPx = max(24, (elem.bounds.width * sx * 1.1f).toInt())
+        val measuredLinePx = paint.measureText(elem.text.substringBefore('\n'))
+        val boxWidthPx = max(
+            max(24, (elem.bounds.width * sx * 1.1f).toInt()),
+            (measuredLinePx + 8f).toInt(),
+        )
         val align = when (elem.alignment) {
             TextAlignment.LEFT -> Layout.Alignment.ALIGN_NORMAL
             TextAlignment.CENTER -> Layout.Alignment.ALIGN_CENTER
@@ -699,6 +706,15 @@ private fun DrawScope.drawShapedTextOverlay(
             boxWidthPx,
         ).setAlignment(align).setIncludePad(false).build()
 
+        // Lock exact glyph baseline vertically to original extracted/OCR baselineYPt
+        val firstBaselinePx = layout.getLineBaseline(0).toFloat()
+        val drawTopPx = elem.baselineYPt * sy - firstBaselinePx
+        val drawLeftPx = when (elem.alignment) {
+            TextAlignment.RIGHT -> elem.bounds.right * sx - boxWidthPx
+            TextAlignment.CENTER -> elem.bounds.centerX * sx - boxWidthPx / 2f
+            TextAlignment.LEFT -> elem.bounds.left * sx
+        }
+
         nativeCanvas.save()
         if (abs(elem.rotationDeg) > 0.1f) {
             nativeCanvas.rotate(
@@ -707,7 +723,7 @@ private fun DrawScope.drawShapedTextOverlay(
                 elem.bounds.centerY * sy,
             )
         }
-        nativeCanvas.translate(elem.bounds.left * sx, elem.bounds.top * sy)
+        nativeCanvas.translate(drawLeftPx, drawTopPx)
         layout.draw(nativeCanvas)
         nativeCanvas.restore()
     }

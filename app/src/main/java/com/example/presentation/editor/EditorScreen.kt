@@ -233,7 +233,7 @@ fun EditorScreen(
                                                     )
                                                     Text(
                                                         text = if (isBenMissing) {
-                                                            "Import ben.traineddata required"
+                                                            "Auto-download official model (~836 KB)"
                                                         } else {
                                                             lang.scriptLabel
                                                         },
@@ -245,10 +245,24 @@ fun EditorScreen(
                                             onClick = {
                                                 showOcrMenu = false
                                                 if (isBenMissing) {
-                                                    importTrainedDataLauncher.launch(arrayOf("*/*"))
+                                                    viewModel.downloadBengaliModelAndNotify()
                                                 } else {
                                                     viewModel.runOcrOnCurrentPage(lang)
                                                 }
+                                            },
+                                        )
+                                    }
+                                    if (!state.isBengaliModelInstalled) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "Import ben.traineddata (Offline)",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                )
+                                            },
+                                            onClick = {
+                                                showOcrMenu = false
+                                                importTrainedDataLauncher.launch(arrayOf("*/*"))
                                             },
                                         )
                                     }
@@ -505,8 +519,21 @@ fun EditorScreen(
 
     val sheetElement = state.selectedTextElement
     if (state.showReplaceSheet && sheetElement != null) {
+        val currentPage = state.currentPage
+        val pageWords = currentPage?.wordElements.orEmpty()
+        val availWidthPt = if (currentPage != null && sheetElement.source != com.example.domain.model.ElementSource.USER_ADDED) {
+            com.example.domain.engine.TypographyEngine.computeAvailableWidthPt(
+                element = sheetElement,
+                samePageWords = pageWords,
+                pageWidthPt = currentPage.widthPt,
+            )
+        } else {
+            sheetElement.bounds.width
+        }
         SmartReplaceSheet(
             element = sheetElement,
+            availableWidthPt = availWidthPt,
+            sameLineNeighbors = pageWords,
             onDismiss = { viewModel.dismissReplaceSheet() },
             onApply = { updated -> viewModel.applyTextReplacement(updated) },
             onDelete = { el -> viewModel.deleteTextElement(el) },

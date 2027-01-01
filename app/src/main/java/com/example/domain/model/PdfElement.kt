@@ -111,12 +111,31 @@ data class TextElement(
     val detectedInkDensity: Float = 0f,
     val detectedIsBold: Boolean = isBold,
     val detectedIsItalic: Boolean = isItalic,
+    // Exact typography & layout preservation metadata
+    val baselineYPt: Float = originalBounds.bottom - (fontSizePt * 0.2f).coerceAtLeast(1f),
+    val originalBaselineYPt: Float = baselineYPt,
+    val letterSpacingPt: Float = 0f,
+    val originalLetterSpacingPt: Float = letterSpacingPt,
+    val wordSpacingPt: Float = 0f,
+    val originalWordSpacingPt: Float = wordSpacingPt,
+    val horizontalScalePct: Float = 100f,
+    val lineHeightMultiplier: Float = 1.18f,
+    val textMatrixValues: List<Float>? = null,
+    val embeddedFontPath: String? = null,
+    val fontMatchReason: String = "",
+    val fontIsFixedPitch: Boolean = false,
+    val fontIsSerif: Boolean = false,
+    val isCurrencyOrNumeric: Boolean = false,
+    val detectedOriginalAlignment: TextAlignment = alignment,
+    val originalTextAdvancePt: Float = originalBounds.width,
 ) {
     val requiresPatchLayer: Boolean get() = source == ElementSource.OCR_DETECTED
+    val hasEmbeddedFont: Boolean get() = !embeddedFontPath.isNullOrBlank()
     val engineSubtitle: String
         get() = when {
-            source == ElementSource.OCR_DETECTED -> "Visual patch layer · Background matched"
+            source == ElementSource.OCR_DETECTED -> "Visual patch layer · Optical typography match"
             source == ElementSource.USER_ADDED -> "New text layer · Vector/Unicode safe"
+            hasEmbeddedFont -> "Native stream · Embedded font preserved"
             else -> "Native content stream · Vector safe"
         }
 }

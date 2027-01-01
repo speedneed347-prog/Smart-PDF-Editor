@@ -9,6 +9,8 @@ import com.example.core.util.SafFileHelper
 import com.example.data.db.RecentDocEntity
 import com.example.data.repo.DocumentRepository
 import com.example.domain.engine.OcrEngine
+import com.example.domain.engine.OcrModelManager
+import com.example.domain.engine.OcrModelsState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -20,6 +22,7 @@ class HomeViewModel(
     private val appContext: Context,
     private val repository: DocumentRepository,
     private val ocrEngine: OcrEngine,
+    private val ocrModelManager: OcrModelManager,
 ) : ViewModel() {
 
     val recentDocuments: StateFlow<List<RecentDocEntity>> = repository.recentDocuments
@@ -36,6 +39,8 @@ class HomeViewModel(
             initialValue = null,
         )
 
+    val ocrModelsState: StateFlow<OcrModelsState> = ocrModelManager.state
+
     private val _isBengaliModelInstalled = MutableStateFlow(ocrEngine.isBengaliModelInstalled())
     val isBengaliModelInstalled: StateFlow<Boolean> = _isBengaliModelInstalled.asStateFlow()
 
@@ -44,6 +49,11 @@ class HomeViewModel(
 
     fun refreshOcrModelStatus() {
         _isBengaliModelInstalled.value = ocrEngine.isBengaliModelInstalled()
+        ocrModelManager.autoStartIfNeeded()
+    }
+
+    fun retryOcrModelDownloads() {
+        ocrModelManager.retryAllMissing()
     }
 
     fun toggleDarkMode(currentlyDark: Boolean) {
@@ -63,6 +73,7 @@ class HomeViewModel(
             SafFileHelper.importBengaliTrainedData(appContext, uri)
                 .onSuccess {
                     _isBengaliModelInstalled.value = true
+                    ocrModelManager.markBengaliInstalled()
                     _statusMessage.value = "Bengali OCR model (ben.traineddata) installed for offline use."
                 }
                 .onFailure { err ->
@@ -79,10 +90,11 @@ class HomeViewModel(
         private val appContext: Context,
         private val repository: DocumentRepository,
         private val ocrEngine: OcrEngine,
+        private val ocrModelManager: OcrModelManager,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return HomeViewModel(appContext, repository, ocrEngine) as T
+            return HomeViewModel(appContext, repository, ocrEngine, ocrModelManager) as T
         }
     }
 }

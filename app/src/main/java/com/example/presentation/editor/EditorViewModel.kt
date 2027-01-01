@@ -16,6 +16,9 @@ import com.example.data.repo.DocumentRepository
 import com.example.domain.engine.DocxEngine
 import com.example.domain.engine.ImageToPdfEngine
 import com.example.domain.engine.OcrEngine
+import com.example.domain.engine.OcrModelManager
+import com.example.domain.engine.OcrModelStatus
+import com.example.domain.engine.OcrModelsState
 import com.example.domain.engine.OcrResult
 import com.example.domain.engine.PdfContentEngine
 import com.example.domain.engine.PdfOpenResult
@@ -53,14 +56,29 @@ class EditorViewModel(
     private val repository: DocumentRepository,
     private val pdfEngine: PdfContentEngine,
     private val ocrEngine: OcrEngine,
+    private val ocrModelManager: OcrModelManager,
     private val docxEngine: DocxEngine,
     private val imageToPdfEngine: ImageToPdfEngine,
 ) : ViewModel() {
+
+    val ocrModelsState: StateFlow<OcrModelsState> = ocrModelManager.state
 
     private val _uiState = MutableStateFlow(
         EditorUiState(isBengaliModelInstalled = ocrEngine.isBengaliModelInstalled())
     )
     val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            ocrModelManager.state.collect { models ->
+                val benReady = models.bengali is OcrModelStatus.Ready || ocrEngine.isBengaliModelInstalled()
+                _uiState.update { cur ->
+                    if (cur.isBengaliModelInstalled == benReady) cur
+                    else cur.copy(isBengaliModelInstalled = benReady)
+                }
+            }
+        }
+    }
 
     private val undoStack = ArrayDeque<EditCommand>()
     private val redoStack = ArrayDeque<EditCommand>()
@@ -482,12 +500,13 @@ class EditorViewModel(
 
             when (val res = ocrEngine.recognizePage(bitmap, page.pageIndex, page.widthPt, page.heightPt, language)) {
                 is OcrResult.BengaliModelMissing -> {
+                    ocrModelManager.downloadBengaliModel()
                     _uiState.update {
                         it.copy(
                             isOcrRunning = false,
                             isBengaliModelInstalled = false,
-                            statusBannerMessage = "Bengali OCR needs ben.traineddata. Import it via the menu or Home screen.",
-                            snackbarMessage = "Missing ben.traineddata — Latin OCR is never substituted for Bengali.",
+                            statusBannerMessage = "Downloading official Bengali OCR model (ben.traineddata, ~836 KB)…",
+                            snackbarMessage = "Downloading official Bengali OCR model… Please retry in a moment.",
                         )
                     }
                 }
@@ -532,10 +551,21 @@ class EditorViewModel(
         }
     }
 
+    fun downloadBengaliModelAndNotify() {
+        ocrModelManager.downloadBengaliModel()
+        _uiState.update {
+            it.copy(
+                statusBannerMessage = "Downloading official Bengali OCR model (ben.traineddata, ~836 KB)…",
+                snackbarMessage = "Downloading official Bengali OCR model…",
+            )
+        }
+    }
+
     fun importBengaliTrainedData(uri: Uri) {
         viewModelScope.launch {
             SafFileHelper.importBengaliTrainedData(appContext, uri)
                 .onSuccess {
+                    ocrModelManager.markBengaliInstalled()
                     _uiState.update {
                         it.copy(
                             isBengaliModelInstalled = true,
@@ -742,20 +772,42 @@ class EditorViewModel(
                             )
                         }
                         cropBmp.recycle()
+                        val isNative = element.source == ElementSource.PDF_NATIVE
+                        // For native PDF text, trust exact PDF content-stream font size & real RGB ink unless missing
+                        val resolvedFontSize = if (isNative && element.fontSizePt in 4f..144f) {
+                            element.fontSizePt
+                        } else {
+                            style.measuredFontSizePt ?: element.fontSizePt
+                        }
+                        val resolvedWeight = if (isNative && element.detectedFontWeight > 400) {
+                            maxOf(element.detectedFontWeight, style.estimatedFontWeight)
+                        } else {
+                            style.estimatedFontWeight
+                        }
+                        val isNumeric = com.example.domain.engine.TypographyEngine.isCurrencyOrNumeric(element.originalText)
+                        val matchReason = element.fontMatchReason.ifBlank {
+                            if (element.source == ElementSource.OCR_DETECTED) {
+                                "Optical stroke match · $resolvedWeight"
+                            } else {
+                                "Native descriptor match"
+                            }
+                        }
                         enriched = element.copy(
                             backgroundColorArgb = style.backgroundColorArgb,
                             textColorArgb = style.inkColorArgb,
-                            fontWeightValue = style.estimatedFontWeight,
-                            isBold = style.isBold,
-                            fontSizePt = style.measuredFontSizePt ?: element.fontSizePt,
+                            fontWeightValue = resolvedWeight,
+                            isBold = resolvedWeight >= 600 || element.isBold,
+                            fontSizePt = resolvedFontSize,
                             styleAutoMatched = true,
-                            detectedFontSizePt = style.measuredFontSizePt ?: element.fontSizePt,
-                            detectedFontWeight = style.estimatedFontWeight,
+                            detectedFontSizePt = resolvedFontSize,
+                            detectedFontWeight = resolvedWeight,
                             detectedTextColorArgb = style.inkColorArgb,
                             detectedBgColorArgb = style.backgroundColorArgb,
                             detectedInkDensity = style.inkDensity,
-                            detectedIsBold = style.isBold,
+                            detectedIsBold = resolvedWeight >= 600 || element.isBold,
                             detectedIsItalic = element.isItalic,
+                            isCurrencyOrNumeric = isNumeric,
+                            fontMatchReason = matchReason,
                         )
                     }
                 }
@@ -1161,6 +1213,7 @@ class EditorViewModel(
         private val repository: DocumentRepository,
         private val pdfEngine: PdfContentEngine,
         private val ocrEngine: OcrEngine,
+        private val ocrModelManager: OcrModelManager,
         private val docxEngine: DocxEngine,
         private val imageToPdfEngine: ImageToPdfEngine,
     ) : ViewModelProvider.Factory {
@@ -1171,6 +1224,7 @@ class EditorViewModel(
                 repository,
                 pdfEngine,
                 ocrEngine,
+                ocrModelManager,
                 docxEngine,
                 imageToPdfEngine,
             ) as T

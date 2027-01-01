@@ -41,6 +41,7 @@ class MainActivity : ComponentActivity() {
                     appContext = applicationContext,
                     repository = container.repository,
                     ocrEngine = container.ocrEngine,
+                    ocrModelManager = container.ocrModelManager,
                 )
             )
             val editorViewModel: EditorViewModel = viewModel(
@@ -49,6 +50,7 @@ class MainActivity : ComponentActivity() {
                     repository = container.repository,
                     pdfEngine = container.pdfEngine,
                     ocrEngine = container.ocrEngine,
+                    ocrModelManager = container.ocrModelManager,
                     docxEngine = container.docxEngine,
                     imageToPdfEngine = container.imageToPdfEngine,
                 )
