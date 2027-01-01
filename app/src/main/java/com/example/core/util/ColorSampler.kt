@@ -309,6 +309,60 @@ object ColorSampler {
         else -> "Light"
     }
 
+    /**
+     * Honest 0..100% optical ink depth metric combining contrast against the paper
+     * background and typographic stroke weight grade.
+     */
+    fun computeDepthPercent(
+        inkColorArgb: Int,
+        backgroundColorArgb: Int,
+        fontWeight: Int,
+    ): Int {
+        val inkLum = 0.299f * Color.red(inkColorArgb) +
+            0.587f * Color.green(inkColorArgb) +
+            0.114f * Color.blue(inkColorArgb)
+        val bgLum = 0.299f * Color.red(backgroundColorArgb) +
+            0.587f * Color.green(backgroundColorArgb) +
+            0.114f * Color.blue(backgroundColorArgb)
+        val contrastNorm = (abs(bgLum - inkLum) / 255f).coerceIn(0f, 1f)
+        val weightNorm = ((fontWeight.coerceIn(300, 900) - 300) / 600f).coerceIn(0f, 1f)
+        return ((contrastNorm * 0.65f + weightNorm * 0.35f) * 100f).roundToInt().coerceIn(0, 100)
+    }
+
+    /**
+     * Computes a 0..100% style match score comparing edited size, ink color,
+     * background color, and stroke weight grade against the original text.
+     */
+    fun computeStyleMatchPercent(
+        origSizePt: Float,
+        editSizePt: Float,
+        origWeight: Int,
+        editWeight: Int,
+        origInkArgb: Int,
+        editInkArgb: Int,
+        origBgArgb: Int,
+        editBgArgb: Int,
+    ): Int {
+        val sizeDiff = abs(origSizePt - editSizePt) / origSizePt.coerceAtLeast(1f)
+        val sizeScore = (1f - sizeDiff * 1.5f).coerceIn(0f, 1f)
+
+        val weightDiff = abs(origWeight - editWeight) / 600f
+        val weightScore = (1f - weightDiff).coerceIn(0f, 1f)
+
+        fun colorDistNorm(a: Int, b: Int): Float {
+            val dr = (Color.red(a) - Color.red(b)).toFloat()
+            val dg = (Color.green(a) - Color.green(b)).toFloat()
+            val db = (Color.blue(a) - Color.blue(b)).toFloat()
+            return (sqrt(dr * dr + dg * dg + db * db) / 441.67f).coerceIn(0f, 1f)
+        }
+
+        val inkScore = (1f - colorDistNorm(origInkArgb, editInkArgb) * 1.4f).coerceIn(0f, 1f)
+        val bgScore = (1f - colorDistNorm(origBgArgb, editBgArgb) * 1.2f).coerceIn(0f, 1f)
+
+        val total = sizeScore * 0.30f + weightScore * 0.30f + inkScore * 0.30f + bgScore * 0.10f
+        return (total * 100f).roundToInt().coerceIn(0, 100)
+    }
+
     fun argbToHex(colorInt: Int): String =
         String.format("#%06X", 0xFFFFFF and colorInt)
 }

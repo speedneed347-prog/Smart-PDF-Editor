@@ -22,7 +22,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.FormatAlignLeft
 import androidx.compose.material.icons.automirrored.outlined.FormatAlignRight
+import androidx.compose.material.icons.outlined.Balance
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FormatAlignCenter
 import androidx.compose.material.icons.outlined.FormatBold
@@ -229,41 +231,59 @@ fun SmartReplaceSheet(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Auto-matched optical style summary pill
-            if (element.styleAutoMatched) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
+            // Side-by-side Original vs Edited comparison & one-tap Balance button
+            if (element.source != ElementSource.USER_ADDED) {
+                val origDepth = remember(
+                    element.detectedTextColorArgb,
+                    element.detectedBgColorArgb,
+                    element.detectedFontWeight,
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(12.dp)
-                                .clip(CircleShape)
-                                .background(Color(element.textColorArgb))
-                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),
-                        )
-                        Text(
-                            text = String.format(
-                                "Auto-matched: %.1f pt · %s · %s %d",
-                                element.fontSizePt,
-                                com.example.core.util.ColorSampler.argbToHex(element.textColorArgb),
-                                com.example.core.util.ColorSampler.weightGradeLabel(element.fontWeightValue),
-                                element.fontWeightValue,
-                            ),
-                            style = MaterialTheme.typography.labelSmall.tabular(),
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
+                    com.example.core.util.ColorSampler.computeDepthPercent(
+                        inkColorArgb = element.detectedTextColorArgb,
+                        backgroundColorArgb = element.detectedBgColorArgb,
+                        fontWeight = element.detectedFontWeight,
+                    )
                 }
+                val editDepth = com.example.core.util.ColorSampler.computeDepthPercent(
+                    inkColorArgb = textColorArgb,
+                    backgroundColorArgb = bgColorArgb,
+                    fontWeight = fontWeightValue,
+                )
+                val matchPercent = com.example.core.util.ColorSampler.computeStyleMatchPercent(
+                    origSizePt = element.detectedFontSizePt,
+                    editSizePt = fontSizePt,
+                    origWeight = element.detectedFontWeight,
+                    editWeight = fontWeightValue,
+                    origInkArgb = element.detectedTextColorArgb,
+                    editInkArgb = textColorArgb,
+                    origBgArgb = element.detectedBgColorArgb,
+                    editBgArgb = bgColorArgb,
+                )
+                val isBalanced = matchPercent >= 98
+
+                StyleComparisonCard(
+                    origSizePt = element.detectedFontSizePt,
+                    origWeight = element.detectedFontWeight,
+                    origDepthPct = origDepth,
+                    origInkArgb = element.detectedTextColorArgb,
+                    origBgArgb = element.detectedBgColorArgb,
+                    editSizePt = fontSizePt,
+                    editWeight = fontWeightValue,
+                    editDepthPct = editDepth,
+                    editInkArgb = textColorArgb,
+                    editBgArgb = bgColorArgb,
+                    matchPercent = matchPercent,
+                    isBalanced = isBalanced,
+                    onBalanceClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        fontSizePt = element.detectedFontSizePt.coerceIn(7f, 48f)
+                        fontWeightValue = element.detectedFontWeight.coerceIn(300, 900)
+                        isBold = element.detectedIsBold || element.detectedFontWeight >= 600
+                        isItalic = element.detectedIsItalic
+                        textColorArgb = element.detectedTextColorArgb
+                        bgColorArgb = element.detectedBgColorArgb
+                    },
+                )
                 Spacer(modifier = Modifier.height(10.dp))
             }
 
@@ -671,19 +691,302 @@ fun SmartReplaceSheet(
                     onClick = {
                         draftText = element.originalText
                         fontId = element.fontFamilyId
-                        fontSizePt = element.fontSizePt
-                        fontWeightValue = element.fontWeightValue
-                        isBold = element.isBold
-                        isItalic = element.isItalic
+                        fontSizePt = element.detectedFontSizePt.coerceIn(7f, 48f)
+                        fontWeightValue = element.detectedFontWeight.coerceIn(300, 900)
+                        isBold = element.detectedIsBold || element.detectedFontWeight >= 600
+                        isItalic = element.detectedIsItalic
                         isUnderline = element.isUnderline
-                        textColorArgb = element.textColorArgb
-                        bgColorArgb = element.backgroundColorArgb
+                        textColorArgb = element.detectedTextColorArgb
+                        bgColorArgb = element.detectedBgColorArgb
                     },
                     modifier = Modifier.align(Alignment.CenterHorizontally),
                 ) {
-                    Text("Reset to detected original style")
+                    Text("Reset to original text & detected style")
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun StyleComparisonCard(
+    origSizePt: Float,
+    origWeight: Int,
+    origDepthPct: Int,
+    origInkArgb: Int,
+    origBgArgb: Int,
+    editSizePt: Float,
+    editWeight: Int,
+    editDepthPct: Int,
+    editInkArgb: Int,
+    editBgArgb: Int,
+    matchPercent: Int,
+    isBalanced: Boolean,
+    onBalanceClick: () -> Unit,
+) {
+    val sizeMatches = kotlin.math.abs(origSizePt - editSizePt) <= 0.25f
+    val weightMatches = origWeight == editWeight
+    val depthMatches = kotlin.math.abs(origDepthPct - editDepthPct) <= 2
+    val inkMatches = (origInkArgb and 0xFFFFFF) == (editInkArgb and 0xFFFFFF)
+    val bgMatches = (origBgArgb and 0xFFFFFF) == (editBgArgb and 0xFFFFFF)
+
+    val badgeContainer = if (isBalanced) {
+        MaterialTheme.colorScheme.secondaryContainer
+    } else {
+        MaterialTheme.colorScheme.tertiaryContainer
+    }
+    val badgeContent = if (isBalanced) {
+        MaterialTheme.colorScheme.onSecondaryContainer
+    } else {
+        MaterialTheme.colorScheme.onTertiaryContainer
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("style_comparison_card"),
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            // Card header: title + Match % pill
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Original vs. Edited",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Surface(
+                    color = badgeContainer,
+                    shape = RoundedCornerShape(6.dp),
+                ) {
+                    Text(
+                        text = if (isBalanced) "Matched · $matchPercent%" else "Match · $matchPercent%",
+                        style = MaterialTheme.typography.labelSmall.tabular(),
+                        color = badgeContent,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Side-by-side table
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                // Column 1: Original detected specs
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        text = "Original",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    CompareSpecRow(
+                        label = "Size",
+                        value = String.format("%.1f pt", origSizePt),
+                        isHighlightedDiff = false,
+                    )
+                    CompareSpecRow(
+                        label = "Depth",
+                        value = "$origDepthPct%",
+                        isHighlightedDiff = false,
+                    )
+                    CompareSpecRow(
+                        label = "Grade",
+                        value = "${com.example.core.util.ColorSampler.weightGradeLabel(origWeight)} $origWeight",
+                        isHighlightedDiff = false,
+                    )
+                    CompareColorRow(
+                        label = "Ink",
+                        colorArgb = origInkArgb,
+                        isHighlightedDiff = false,
+                    )
+                    CompareColorRow(
+                        label = "Paper",
+                        colorArgb = origBgArgb,
+                        isHighlightedDiff = false,
+                    )
+                }
+
+                // Hairline center divider
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(104.dp)
+                        .background(MaterialTheme.colorScheme.outlineVariant),
+                )
+
+                // Column 2: Live edited specs
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        text = "Edited",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isBalanced) {
+                            MaterialTheme.colorScheme.secondary
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                    )
+                    CompareSpecRow(
+                        label = "Size",
+                        value = String.format("%.1f pt", editSizePt),
+                        isHighlightedDiff = !sizeMatches,
+                    )
+                    CompareSpecRow(
+                        label = "Depth",
+                        value = "$editDepthPct%",
+                        isHighlightedDiff = !depthMatches,
+                    )
+                    CompareSpecRow(
+                        label = "Grade",
+                        value = "${com.example.core.util.ColorSampler.weightGradeLabel(editWeight)} $editWeight",
+                        isHighlightedDiff = !weightMatches,
+                    )
+                    CompareColorRow(
+                        label = "Ink",
+                        colorArgb = editInkArgb,
+                        isHighlightedDiff = !inkMatches,
+                    )
+                    CompareColorRow(
+                        label = "Paper",
+                        colorArgb = editBgArgb,
+                        isHighlightedDiff = !bgMatches,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // One-tap Balance / Match button
+            if (isBalanced) {
+                OutlinedButton(
+                    onClick = onBalanceClick,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("balance_match_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.CheckCircle,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Balanced with Original",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
+                }
+            } else {
+                Button(
+                    onClick = onBalanceClick,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("balance_match_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Balance,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Balance & Match Original",
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompareSpecRow(
+    label: String,
+    value: String,
+    isHighlightedDiff: Boolean,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelSmall.tabular(),
+            color = if (isHighlightedDiff) {
+                MaterialTheme.colorScheme.tertiary
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun CompareColorRow(
+    label: String,
+    colorArgb: Int,
+    isHighlightedDiff: Boolean,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(Color(colorArgb))
+                    .border(0.75.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),
+            )
+            Text(
+                text = com.example.core.util.ColorSampler.argbToHex(colorArgb),
+                style = MaterialTheme.typography.labelSmall.tabular(),
+                color = if (isHighlightedDiff) {
+                    MaterialTheme.colorScheme.tertiary
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+                maxLines = 1,
+            )
         }
     }
 }

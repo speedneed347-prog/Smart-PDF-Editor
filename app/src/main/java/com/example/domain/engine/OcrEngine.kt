@@ -142,6 +142,7 @@ class OcrEngine(private val context: Context) {
                             lineGroupId = lineId,
                             ocrConfidence = line.confidence,
                             styleAutoMatched = true,
+                            detectedInkDensity = lineStyle.inkDensity,
                         )
                     )
 
@@ -178,6 +179,7 @@ class OcrEngine(private val context: Context) {
                                 lineGroupId = lineId,
                                 ocrConfidence = el.confidence,
                                 styleAutoMatched = true,
+                                detectedInkDensity = wStyle.inkDensity,
                             )
                         )
                     }
@@ -265,6 +267,7 @@ class OcrEngine(private val context: Context) {
                                 lineGroupId = currentLineId,
                                 ocrConfidence = iterator.confidence(TessBaseAPI.PageIteratorLevel.RIL_TEXTLINE) / 100f,
                                 styleAutoMatched = true,
+                                detectedInkDensity = style.inkDensity,
                             )
                         )
                     }
@@ -312,6 +315,7 @@ class OcrEngine(private val context: Context) {
                                 lineGroupId = parentLine,
                                 ocrConfidence = iterator.confidence(TessBaseAPI.PageIteratorLevel.RIL_WORD) / 100f,
                                 styleAutoMatched = true,
+                                detectedInkDensity = style.inkDensity,
                             )
                         )
                     }

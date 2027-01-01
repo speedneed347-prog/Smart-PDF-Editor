@@ -104,6 +104,13 @@ data class TextElement(
     val lineGroupId: String = id,
     val ocrConfidence: Float? = null,
     val styleAutoMatched: Boolean = false,
+    val detectedFontSizePt: Float = fontSizePt,
+    val detectedFontWeight: Int = fontWeightValue,
+    val detectedTextColorArgb: Int = textColorArgb,
+    val detectedBgColorArgb: Int = backgroundColorArgb,
+    val detectedInkDensity: Float = 0f,
+    val detectedIsBold: Boolean = isBold,
+    val detectedIsItalic: Boolean = isItalic,
 ) {
     val requiresPatchLayer: Boolean get() = source == ElementSource.OCR_DETECTED
     val engineSubtitle: String

@@ -703,6 +703,13 @@ class EditorViewModel(
                         isBold = style.isBold,
                         fontSizePt = style.measuredFontSizePt ?: element.fontSizePt,
                         styleAutoMatched = true,
+                        detectedFontSizePt = style.measuredFontSizePt ?: element.fontSizePt,
+                        detectedFontWeight = style.estimatedFontWeight,
+                        detectedTextColorArgb = style.inkColorArgb,
+                        detectedBgColorArgb = style.backgroundColorArgb,
+                        detectedInkDensity = style.inkDensity,
+                        detectedIsBold = style.isBold,
+                        detectedIsItalic = element.isItalic,
                     )
                 }
             }
