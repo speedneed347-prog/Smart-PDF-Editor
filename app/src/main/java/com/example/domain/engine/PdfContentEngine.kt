@@ -222,12 +222,62 @@ class PdfContentEngine(private val context: Context) {
                 if (pageIndex !in 0 until renderer.pageCount) return@withLock null
                 val page = renderer.openPage(pageIndex)
                 try {
-                    val safeWidth = targetWidthPx.coerceIn(120, 2200)
+                    val safeWidth = targetWidthPx.coerceIn(120, 2800)
                     val aspect = page.height.toFloat() / page.width.coerceAtLeast(1).toFloat()
-                    val safeHeight = (safeWidth * aspect).toInt().coerceIn(120, 3200)
+                    val safeHeight = (safeWidth * aspect).toInt().coerceIn(120, 4000)
                     val bitmap = Bitmap.createBitmap(safeWidth, safeHeight, Bitmap.Config.ARGB_8888)
                     bitmap.eraseColor(Color.WHITE)
                     page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bitmap
+                } finally {
+                    page.close()
+                }
+            }.getOrNull()
+        }
+    }
+
+    /**
+     * Renders an arbitrary PDF sub-rectangle directly from vector outlines into a
+     * crisp screen-sized (or high-DPI sampling) bitmap. Eliminates blur at any zoom
+     * (200%–450%+) with constant low memory usage — matching Files by Google sharpness.
+     */
+    suspend fun renderPageRegionBitmap(
+        pdfFile: File,
+        pageIndex: Int,
+        regionPdfRect: PdfRect,
+        pageWidthPt: Float,
+        pageHeightPt: Float,
+        outWidthPx: Int,
+        outHeightPx: Int,
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        renderMutex.withLock {
+            runCatching {
+                ensureRendererLocked(pdfFile)
+                val renderer = pdfRenderer ?: return@withLock null
+                if (pageIndex !in 0 until renderer.pageCount) return@withLock null
+                val safeW = outWidthPx.coerceIn(16, 2200)
+                val safeH = outHeightPx.coerceIn(16, 2800)
+                val page = renderer.openPage(pageIndex)
+                try {
+                    val ptToNativeX = page.width.toFloat() / pageWidthPt.coerceAtLeast(1f)
+                    val ptToNativeY = page.height.toFloat() / pageHeightPt.coerceAtLeast(1f)
+
+                    val rLeft = regionPdfRect.left * ptToNativeX
+                    val rTop = regionPdfRect.top * ptToNativeY
+                    val rWidth = (regionPdfRect.width * ptToNativeX).coerceAtLeast(1f)
+                    val rHeight = (regionPdfRect.height * ptToNativeY).coerceAtLeast(1f)
+
+                    val scaleX = safeW.toFloat() / rWidth
+                    val scaleY = safeH.toFloat() / rHeight
+
+                    val matrix = android.graphics.Matrix().apply {
+                        postTranslate(-rLeft, -rTop)
+                        postScale(scaleX, scaleY)
+                    }
+
+                    val bitmap = Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
+                    bitmap.eraseColor(Color.WHITE)
+                    page.render(bitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                     bitmap
                 } finally {
                     page.close()

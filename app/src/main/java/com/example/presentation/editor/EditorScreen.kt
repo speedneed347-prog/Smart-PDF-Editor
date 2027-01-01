@@ -479,6 +479,9 @@ fun EditorScreen(
                                 drawColorArgb = state.drawColorArgb,
                                 strokeWidthPt = state.strokeWidthPt,
                                 onLoadPageBitmap = { idx -> viewModel.loadPageBitmap(idx) },
+                                onLoadCrispRegion = { idx, rect, w, h ->
+                                    viewModel.loadPageRegionBitmap(idx, rect, w, h)
+                                },
                                 onZoomChange = { viewModel.setZoom(it) },
                                 onTapPdfPoint = { x, y -> viewModel.onCanvasTap(x, y) },
                                 onCommitStroke = { pts -> viewModel.addFreehandStroke(pts) },

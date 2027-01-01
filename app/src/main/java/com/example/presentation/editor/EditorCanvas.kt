@@ -37,6 +37,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
@@ -64,15 +65,23 @@ import com.example.domain.model.AnnotationKind
 import com.example.domain.model.EditorTool
 import com.example.domain.model.ElementSource
 import com.example.domain.model.PageModel
+import com.example.domain.model.PdfRect
 import com.example.domain.model.SelectionGranularity
 import com.example.domain.model.StrokePoint
 import com.example.domain.model.TextAlignment
 import com.example.domain.model.TextElement
 import java.io.File
+import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+private data class CrispTile(
+    val pageIndex: Int,
+    val rectPt: PdfRect,
+    val bitmap: Bitmap,
+)
 
 /**
  * Interactive PDF & OCR Canvas with unified centroid-anchored pinch-to-zoom,
@@ -92,6 +101,7 @@ fun EditorCanvas(
     drawColorArgb: Int,
     strokeWidthPt: Float,
     onLoadPageBitmap: suspend (Int) -> Bitmap?,
+    onLoadCrispRegion: suspend (pageIndex: Int, regionPdfRect: PdfRect, outWidthPx: Int, outHeightPx: Int) -> Bitmap?,
     onZoomChange: (Float) -> Unit,
     onTapPdfPoint: (Float, Float) -> Unit,
     onCommitStroke: (List<StrokePoint>) -> Unit,
@@ -103,6 +113,8 @@ fun EditorCanvas(
     val density = LocalDensity.current
 
     var pageBitmap by remember(page.pageIndex) { mutableStateOf<Bitmap?>(null) }
+    var crispTile by remember(page.pageIndex) { mutableStateOf<CrispTile?>(null) }
+    val crispTilePaint = remember { Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG) }
     // Local gesture zoom mirrors external zoomScale smoothly without restarting pointerInput
     var localZoom by remember(page.pageIndex) { mutableFloatStateOf(zoomScale) }
     var panOffset by remember(page.pageIndex) { mutableStateOf(Offset.Zero) }
@@ -139,6 +151,7 @@ fun EditorCanvas(
     val currentPage by rememberUpdatedState(page)
     val currentTool by rememberUpdatedState(activeTool)
     val currentSelectedTextId by rememberUpdatedState(selectedTextId)
+    val currentOnLoadCrispRegion by rememberUpdatedState(onLoadCrispRegion)
     val currentOnZoomChange by rememberUpdatedState(onZoomChange)
     val currentOnTapPdfPoint by rememberUpdatedState(onTapPdfPoint)
     val currentOnCommitStroke by rememberUpdatedState(onCommitStroke)
@@ -208,6 +221,53 @@ fun EditorCanvas(
                 x = rawPan.x.coerceIn(-maxX, maxX),
                 y = rawPan.y.coerceIn(-maxY, maxY),
             )
+        }
+
+        // Debounced crisp vector tile re-rendering for the visible slice when zoomed in
+        LaunchedEffect(page.pageIndex, localZoom, panOffset, viewportSizePx, fitWidthPx, fitHeightPx) {
+            if (localZoom <= 1.15f || viewportSizePx.width <= 0 || viewportSizePx.height <= 0) {
+                crispTile = null
+                return@LaunchedEffect
+            }
+            delay(110L)
+
+            val vpW = viewportSizePx.width.toFloat()
+            val vpH = viewportSizePx.height.toFloat()
+            val topLeftPdf = viewportToPdfPoint(Offset.Zero)
+            val bottomRightPdf = viewportToPdfPoint(Offset(vpW, vpH))
+
+            val padX = (bottomRightPdf.x - topLeftPdf.x).coerceAtLeast(10f) * 0.08f
+            val padY = (bottomRightPdf.y - topLeftPdf.y).coerceAtLeast(10f) * 0.08f
+
+            val left = (min(topLeftPdf.x, bottomRightPdf.x) - padX).coerceIn(0f, page.widthPt)
+            val top = (min(topLeftPdf.y, bottomRightPdf.y) - padY).coerceIn(0f, page.heightPt)
+            val right = (max(topLeftPdf.x, bottomRightPdf.x) + padX).coerceIn(0f, page.widthPt)
+            val bottom = (max(topLeftPdf.y, bottomRightPdf.y) + padY).coerceIn(0f, page.heightPt)
+
+            val region = PdfRect(left, top, right, bottom)
+            if (region.width < 2f || region.height < 2f) {
+                crispTile = null
+                return@LaunchedEffect
+            }
+
+            // Preserve exact square pixel aspect ratio while matching physical screen pixels
+            val screenPxPerPtX = (fitWidthPx * localZoom) / page.widthPt.coerceAtLeast(1f)
+            val screenPxPerPtY = (fitHeightPx * localZoom) / page.heightPt.coerceAtLeast(1f)
+            val rawW = region.width * screenPxPerPtX
+            val rawH = region.height * screenPxPerPtY
+            val fitCap = min(1f, min(1800f / rawW.coerceAtLeast(1f), 2200f / rawH.coerceAtLeast(1f)))
+            val outW = (rawW * fitCap).roundToInt().coerceIn(64, 1800)
+            val outH = (rawH * fitCap).roundToInt().coerceIn(64, 2200)
+
+            val tileBmp = currentOnLoadCrispRegion(page.pageIndex, region, outW, outH)
+            if (tileBmp != null) {
+                // Swap reference without manual recycle so RenderThread cannot draw a recycled bitmap
+                crispTile = CrispTile(
+                    pageIndex = page.pageIndex,
+                    rectPt = region,
+                    bitmap = tileBmp,
+                )
+            }
         }
 
         val touchSlopPx = with(density) { 8.dp.toPx() }
@@ -390,11 +450,33 @@ fun EditorCanvas(
                             val sx = size.width / page.widthPt.coerceAtLeast(1f)
                             val sy = size.height / page.heightPt.coerceAtLeast(1f)
 
-                            // 1. Base rendered PDF page bitmap
+                            // 1. Base rendered PDF page bitmap (high quality filtering)
                             drawImage(
                                 image = bmp.asImageBitmap(),
                                 dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
+                                filterQuality = FilterQuality.High,
                             )
+
+                            // 1b. Crisp vector tile overlay for the zoomed visible region (exact sub-pixel align)
+                            val activeTile = crispTile
+                            if (activeTile != null &&
+                                activeTile.pageIndex == page.pageIndex &&
+                                !activeTile.bitmap.isRecycled
+                            ) {
+                                drawIntoCanvas { canvas ->
+                                    canvas.nativeCanvas.drawBitmap(
+                                        activeTile.bitmap,
+                                        null,
+                                        android.graphics.RectF(
+                                            activeTile.rectPt.left * sx,
+                                            activeTile.rectPt.top * sy,
+                                            activeTile.rectPt.right * sx,
+                                            activeTile.rectPt.bottom * sy,
+                                        ),
+                                        crispTilePaint,
+                                    )
+                                }
+                            }
 
                             // 2. Highlights beneath edited text patches
                             page.annotations.filter { it.kind == AnnotationKind.HIGHLIGHT }.forEach { mark ->
@@ -513,7 +595,7 @@ fun EditorCanvas(
                                         elem.source == ElementSource.USER_ADDED -> selectedOutline
                                         else -> nativeOutline
                                     }
-                                    val alpha = if (isSelected) 0.95f else if (elem.isModified) 0.65f else 0.28f
+                                    val alpha = if (isSelected) 0.95f else if (elem.isModified) 0.65f else 0.16f
                                     drawRect(
                                         color = color.copy(alpha = alpha),
                                         topLeft = Offset(elem.bounds.left * sx, elem.bounds.top * sy),

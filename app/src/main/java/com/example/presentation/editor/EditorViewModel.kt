@@ -321,7 +321,7 @@ class EditorViewModel(
         }
     }
 
-    suspend fun loadPageBitmap(pageIndex: Int, widthPx: Int = 1150): Bitmap? {
+    suspend fun loadPageBitmap(pageIndex: Int, widthPx: Int = 1800): Bitmap? {
         val path = _uiState.value.workingPdfPath
         if (path.isBlank()) return null
         val key = "${pageIndex}_$widthPx"
@@ -329,6 +329,26 @@ class EditorViewModel(
         val bmp = pdfEngine.renderPageBitmap(File(path), pageIndex, widthPx) ?: return null
         pageBitmapCache.put(key, bmp)
         return bmp
+    }
+
+    suspend fun loadPageRegionBitmap(
+        pageIndex: Int,
+        regionPdfRect: PdfRect,
+        outWidthPx: Int,
+        outHeightPx: Int,
+    ): Bitmap? {
+        val path = _uiState.value.workingPdfPath
+        val page = _uiState.value.pages.getOrNull(pageIndex) ?: return null
+        if (path.isBlank()) return null
+        return pdfEngine.renderPageRegionBitmap(
+            pdfFile = File(path),
+            pageIndex = pageIndex,
+            regionPdfRect = regionPdfRect,
+            pageWidthPt = page.widthPt,
+            pageHeightPt = page.heightPt,
+            outWidthPx = outWidthPx,
+            outHeightPx = outHeightPx,
+        )
     }
 
     suspend fun loadThumbnailBitmap(pageIndex: Int): Bitmap? {
@@ -676,41 +696,68 @@ class EditorViewModel(
         viewModelScope.launch {
             var enriched = element
             if (!element.isModified && element.source != ElementSource.USER_ADDED) {
-                val bmp = loadPageBitmap(element.pageIndex, widthPx = 1400)
                 val page = _uiState.value.pages.getOrNull(element.pageIndex)
-                if (bmp != null && page != null) {
-                    val sx = bmp.width / page.widthPt.coerceAtLeast(1f)
-                    val sy = bmp.height / page.heightPt.coerceAtLeast(1f)
-                    val rectPx = RectF(
-                        element.originalBounds.left * sx,
-                        element.originalBounds.top * sy,
-                        element.originalBounds.right * sx,
-                        element.originalBounds.bottom * sy,
+                val path = _uiState.value.workingPdfPath
+                if (page != null && path.isNotBlank()) {
+                    // Render a razor-sharp ~600 DPI vector crop around ONLY this word/line
+                    // so color grading, ink depth, weight, and font size are measured cleanly
+                    // without blurry anti-aliasing fringes.
+                    val padPt = 5f
+                    val cropRect = PdfRect(
+                        left = (element.originalBounds.left - padPt).coerceAtLeast(0f),
+                        top = (element.originalBounds.top - padPt).coerceAtLeast(0f),
+                        right = (element.originalBounds.right + padPt).coerceAtMost(page.widthPt),
+                        bottom = (element.originalBounds.bottom + padPt).coerceAtMost(page.heightPt),
                     )
-                    val style = withContext(Dispatchers.Default) {
-                        ColorSampler.analyzeTextStyle(
-                            bitmap = bmp,
-                            boxInBitmapPx = rectPx,
-                            pxPerPtY = sy,
-                            hintBoldFromPdfFont = element.isBold,
-                            hintFontSizePt = element.fontSizePt,
+                    val sampleScale = (480f / cropRect.width.coerceAtLeast(12f)).coerceIn(4f, 10f)
+                    val cropW = (cropRect.width * sampleScale).toInt().coerceIn(64, 960)
+                    val cropH = (cropRect.height * sampleScale).toInt().coerceIn(32, 480)
+
+                    val cropBmp = pdfEngine.renderPageRegionBitmap(
+                        pdfFile = File(path),
+                        pageIndex = element.pageIndex,
+                        regionPdfRect = cropRect,
+                        pageWidthPt = page.widthPt,
+                        pageHeightPt = page.heightPt,
+                        outWidthPx = cropW,
+                        outHeightPx = cropH,
+                    )
+
+                    if (cropBmp != null) {
+                        val sx = cropBmp.width / cropRect.width.coerceAtLeast(1f)
+                        val sy = cropBmp.height / cropRect.height.coerceAtLeast(1f)
+                        val innerRectPx = RectF(
+                            (element.originalBounds.left - cropRect.left) * sx,
+                            (element.originalBounds.top - cropRect.top) * sy,
+                            (element.originalBounds.right - cropRect.left) * sx,
+                            (element.originalBounds.bottom - cropRect.top) * sy,
+                        )
+                        val style = withContext(Dispatchers.Default) {
+                            ColorSampler.analyzeTextStyle(
+                                bitmap = cropBmp,
+                                boxInBitmapPx = innerRectPx,
+                                pxPerPtY = sy,
+                                hintBoldFromPdfFont = element.isBold,
+                                hintFontSizePt = element.fontSizePt,
+                            )
+                        }
+                        cropBmp.recycle()
+                        enriched = element.copy(
+                            backgroundColorArgb = style.backgroundColorArgb,
+                            textColorArgb = style.inkColorArgb,
+                            fontWeightValue = style.estimatedFontWeight,
+                            isBold = style.isBold,
+                            fontSizePt = style.measuredFontSizePt ?: element.fontSizePt,
+                            styleAutoMatched = true,
+                            detectedFontSizePt = style.measuredFontSizePt ?: element.fontSizePt,
+                            detectedFontWeight = style.estimatedFontWeight,
+                            detectedTextColorArgb = style.inkColorArgb,
+                            detectedBgColorArgb = style.backgroundColorArgb,
+                            detectedInkDensity = style.inkDensity,
+                            detectedIsBold = style.isBold,
+                            detectedIsItalic = element.isItalic,
                         )
                     }
-                    enriched = element.copy(
-                        backgroundColorArgb = style.backgroundColorArgb,
-                        textColorArgb = style.inkColorArgb,
-                        fontWeightValue = style.estimatedFontWeight,
-                        isBold = style.isBold,
-                        fontSizePt = style.measuredFontSizePt ?: element.fontSizePt,
-                        styleAutoMatched = true,
-                        detectedFontSizePt = style.measuredFontSizePt ?: element.fontSizePt,
-                        detectedFontWeight = style.estimatedFontWeight,
-                        detectedTextColorArgb = style.inkColorArgb,
-                        detectedBgColorArgb = style.backgroundColorArgb,
-                        detectedInkDensity = style.inkDensity,
-                        detectedIsBold = style.isBold,
-                        detectedIsItalic = element.isItalic,
-                    )
                 }
             }
             _uiState.update {
